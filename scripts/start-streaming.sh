@@ -7,6 +7,12 @@ source "$SCRIPT_DIR/env.sh"
 LOGDIR=$PROJECT_DIR/data/logs
 mkdir -p "$LOGDIR"
 
+# Add replay tables once without re-running the base schema.
+mysql_args=(-h"${MYSQL_HOST:-127.0.0.1}" -P"${MYSQL_PORT:-3306}" -u"${MYSQL_FLIGHT_USER:-flight}" "${MYSQL_DATABASE:-flight_delay}")
+if ! MYSQL_PWD="$MYSQL_FLIGHT_PASSWORD" mysql "${mysql_args[@]}" -e 'SELECT 1 FROM replay_kpi, replay_alert LIMIT 0' 2>/dev/null; then
+  MYSQL_PWD="$MYSQL_FLIGHT_PASSWORD" mysql "${mysql_args[@]}" < "$PROJECT_DIR/sql/replay.sql"
+fi
+
 # 1) HBase Thrift
 if ! ss -ltn 2>/dev/null | grep -q ':9090 '; then
   nohup "$HBASE_HOME/bin/hbase" thrift start -p 9090 > "$LOGDIR/hbase-thrift.out" 2>&1 &

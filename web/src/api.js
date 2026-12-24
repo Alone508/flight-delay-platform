@@ -15,6 +15,7 @@ http.interceptors.response.use(
 )
 
 export const api = {
+  snapshot: () => http.get('/realtime/snapshot'),
   realtimeKpi: () => http.get('/realtime/kpi'),
   trend: (minutes = 60) => http.get('/realtime/trend', { params: { minutes } }),
   airportsRank: (limit = 10) => http.get('/airports/rank', { params: { limit } }),

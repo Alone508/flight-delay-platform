@@ -11,7 +11,8 @@ AWC / Open-Meteo ─► weather_collector.py ─► data/logs/weather_events.log
                                                                                   └─► HDFS /flight/ods/weather
 CSV ─► Spark clean_dwd.py ─► DWD Parquet ─► ads_stats.py ─► MySQL ADS / HDFS DWS
 DWD + 历史天气 ─► train_model.py ─► MLlib 模型 / ads_predictions / ads_model_metrics
-Kafka ─► realtime_kpi.py ─► ads_realtime_kpi + ads_alerts + HDFS DWS + HBase airport_realtime
+Kafka ─► realtime_kpi.py（回放）─► replay_event / replay_kpi / replay_alert + HBase + HDFS DWS
+Kafka ─► realtime_kpi.py（无批次）─► ads_realtime_kpi + ads_alerts + HDFS DWS + HBase airport_realtime
 Kafka ─► hbase_sink.py ─► HBase flight_detail
 MySQL / HBase REST 8085 ─► Spring Boot 8080 ─► Vue 5173
 ```
@@ -43,9 +44,9 @@ scripts/start-streaming.sh
 scripts/start-app.sh
 
 # 4) 回放 10 个历史日（约 10 分钟；speedup=1440）
-python -I collector/flight_replay.py --start-date 2019-01-01 --end-date 2019-01-10 --speedup 1440
+.venv/bin/python -I collector/flight_replay.py --reset --start-date 2019-01-01 --end-date 2019-01-10 --speedup 1440
 
-# 5) 天气（可 --once，或常驻每 300 秒）
+# 5) 可选的实时天气采集，历史回放直接读取 data/weather/parts
 python -I collector/weather_collector.py --once
 
 # 停止
@@ -55,6 +56,8 @@ scripts/stop-all.sh
 ```
 
 浏览器打开 `http://localhost:5173/`；Swagger：`http://localhost:8080/swagger-ui.html`。
+
+新一轮演示用 `scripts/demo.sh` 或上述 --reset 命令，只重置回放进度，不清空 Taildir 日志。中断后去掉 --reset 续播。大屏通过 [回放快照](http://localhost:8080/api/realtime/snapshot) 区分发送、入库和数据过期。详见 [回放与告警](docs/PRED.md)。
 
 ## 离线批处理
 
@@ -85,6 +88,8 @@ docs/         实施计划、环境说明
 ## 验收
 
 ```bash
+.venv/bin/python scripts/test_replay.py
+.venv/bin/python scripts/verify_replay.py  # 新版回放暂停或完成，等待入库后执行
 .venv/bin/python scripts/test_correctness.py  # 本地 Spark 和 MySQL 临时表回归
 scripts/verify_stack.sh --with-spark
 scripts/verify_api.sh
@@ -108,7 +113,7 @@ node web/scripts/screenshot.mjs      # 输出 /tmp/shot-*.png，四页 + 明细�
 
 ## 已验证结果
 
-- 10 天完整回放：**19,218** 条事件；Kafka/HDFS/Spark KPI/HBase sink 全链路正常。
+- 旧版 10 天回放：**19,218** 条事件；Kafka/HDFS/Spark KPI/HBase sink 全链路正常。
 - HBase `flight_detail` 已回填 **19,568** 行（覆盖 `ads_flight_list` 全部航班）。
 - Sqoop import（MySQL→HDFS）与 export（HDFS→MySQL，`scripts/sqoop-export-demo.sh`）均成功。
 - Playwright + Chromium 真实浏览器打开四个页面：**0 控制台错误**，四页截图 + 明细弹窗正常。

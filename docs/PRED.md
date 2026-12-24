@@ -1,3 +1,23 @@
+# 回放监测与阈值告警
+
+## 新版回放
+
+先加载 `source scripts/env.sh`，使用项目 .venv。启动方式见 [README](../README.md)。`scripts/start-streaming.sh` 在既有 MySQL 库检查并初始化 [回放表和视图](../sql/replay.sql)，不改旧表。以下命令每次先发 100 条，再从下一条续播。
+
+```bash
+.venv/bin/python -I collector/flight_replay.py --reset --limit 100 --speedup 1440
+.venv/bin/python -I collector/flight_replay.py --speedup 1440
+```
+
+- Ctrl+C 或 --limit 暂停。续播可变更速度，输入范围、记录内容与输出文件需保持一致。--reset 开新批次，--loop 逐轮生成独立 ID。不要截断 Flume 日志。默认进度文件为 data/logs/flight_events.offset，API 可用 REPLAY_OFFSET 指向自定义文件。
+- source_time 是始发地计划时间，跨机场汇总比较各地相同钟点，不能解释为同一 UTC 时刻。event_time 为发送 UTC 时间，processed_at 为处理记录时间。倍速只调整发送间隔。历史天气取本地 data/weather/parts 的机场、日期和小时，数据来自 collector/weather_history.py。匹配数表示找到小时记录，个别观测值仍可缺失。缺站缺时留空。
+- Spark 对带 run_id 的消息使用独立检查点，按 source_time 截取分钟。首次从 Kafka 最早可用位置读取，以后恢复位点。replay_event 按 run_id、seq 去重，replay_kpi 视图提供分钟统计。回放不受旧流的墙钟水印约束。HBase airport_realtime 键为 run_id|airport|YYYY-MM-DD HH:MM，flight_detail 仍沿用原航班键。Parquet 在 /flight/dws/replay_kpi/run_id=…/batch_id=… 下，按机场分钟取最大 batch_id 的快照。
+- /api/realtime/snapshot 返回当前批次发送数、入库数、待同步数、天气匹配数、最后业务时间、最近入库间隔和图表。大屏汇总 (最新业务分钟 − 60 分钟, 最新业务分钟]，趋势按有记录的分钟展示。发送心跳中断超过 30 秒标记中断，积压且恢复运行、上次入库均已超过 60 秒标记过期。完成发送时仍有积压会显示等待入库。无新版进度文件时走原实时统计，超过 60 秒无更新标记过期。原 /api/realtime/kpi、/api/realtime/trend 和 /api/alerts 保留无批次口径。
+- 每个机场在滑动 60 分钟内至少有 5 个有效起飞样本才告警。5 是演示默认值。沿用下文 WARN、CRITICAL 阈值，持续越界合并，记录首次触发、最近更新、最高等级、触发次数。恢复正常或样本过期后记录恢复时间，指标保留最后触发值。每个微批按当前批次完整历史重算，支持乱序修正。此方式面向单机短期演示，超长回放的重算成本会增长。旧批次数据不会自动清理。
+- 等待发送数与入库数相等后运行 `.venv/bin/python scripts/verify_replay.py`，检查序号连续性、天气数量、窗口行数、告警状态和 HBase 对账。可加 --offset-file 指定状态文件，加 --parquet 指向本地复制的 replay_kpi 根目录复核 Parquet。各存储间没有分布式事务，失败时保留检查点重试，写入过程中可能短暂不一致。
+
+## 无批次实时事件与历史演示记录
+
 ## 一、近 60 分钟趋势的数据来源
 
 链路如下：
@@ -99,7 +119,7 @@ avg_dep_delay > 30 分钟  或  delayed_ratio > 0.30
 ```bash
 cd ~/projects/flights/flight-delay-platform
 source scripts/env.sh
-python -I collector/flight_replay.py --start-date 2019-01-01 --end-date 2019-01-10 --speedup 1440
+.venv/bin/python -I collector/flight_replay.py --reset --start-date 2019-01-01 --end-date 2019-01-10 --speedup 1440
 ```
 
 ## 五、当前实现的主要限制

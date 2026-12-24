@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """航班事件回放器：把历史 CSV 压缩到墙钟时间轴，追加 JSON Lines。
 
-event_time  = run_start + (source_time - batch_min_source_time) / speedup
-source_time = 原始航班计划起飞时间（UTC）
+event_time  = 实际发送时刻（UTC）
+source_time = 原始航班计划起飞时间（机场当地时间）
 speedup=1440 表示 1 个历史日压缩到 1 个现实分钟。
 
 用法（先 source scripts/env.sh）：
   python -I collector/flight_replay.py --start-date 2019-01-01 --end-date 2019-01-10 --speedup 1440
   python -I collector/flight_replay.py --limit 100 --speedup 200000   # 快速联调
-  python -I collector/flight_replay.py --reset                        # 从偏移点重新开始
+  python -I collector/flight_replay.py --reset                        # 新批次，保留已有日志
 """
 from __future__ import annotations
 
@@ -17,6 +17,11 @@ import datetime as dt
 import json
 import os
 import sys
+import uuid
+import math
+import fcntl
+import hashlib
+import pyarrow.dataset as ds
 import time
 from pathlib import Path
 
@@ -61,7 +66,7 @@ def load_rows(csv_path: Path, start: str, end: str) -> pd.DataFrame:
         df["CRS_DEP_TIME"].astype(str).str.strip().str.split(".").str[0].str.zfill(4)
     )
     df = df[df["crs_dep_time"].str.fullmatch(r"\d{4}")]
-    df = df[(df["crs_dep_time"].str[2:].astype(int) < 60)]
+    df = df[(df["crs_dep_time"].str[2:].astype(int) < 60) & (df["crs_dep_time"].str[:2].astype(int) < 24)]
     df["source_dt"] = pd.to_datetime(
         df["FL_DATE"] + " " + df["crs_dep_time"], format="%Y-%m-%d %H%M", errors="coerce"
     )
@@ -71,14 +76,17 @@ def load_rows(csv_path: Path, start: str, end: str) -> pd.DataFrame:
     )
     df = df.sort_values(["source_dt", "event_id"], kind="mergesort").reset_index(drop=True)
     log(f"载入 {len(df):,} 条事件（{df['source_dt'].min()} ~ {df['source_dt'].max()}）")
+    if df.empty:
+        raise SystemExit("无有效计划时间")
     return df
 
 
 def num(v, default=0.0):
     try:
-        if v is None or v == "":
+        if pd.isna(v) or v == "":
             return default
-        return float(v)
+        x = float(v)
+        return x if math.isfinite(x) else default
     except (TypeError, ValueError):
         return default
 
@@ -89,7 +97,7 @@ def build_event(row: pd.Series, event_time: dt.datetime) -> dict:
         "event_id": row["event_id"],
         "event_type": "flight_status",
         "event_time": iso_z(event_time),
-        "source_time": src.isoformat() + "Z",
+        "source_time": src.isoformat(),
         "flight": {
             "fl_date": row["FL_DATE"],
             "airline": row["AIRLINE_CODE"],
@@ -97,8 +105,8 @@ def build_event(row: pd.Series, event_time: dt.datetime) -> dict:
             "origin": row["ORIGIN"],
             "dest": row["DEST"],
             "crs_dep_time": row["crs_dep_time"],
-            "dep_delay": num(row["DEP_DELAY"]),
-            "arr_delay": num(row["ARR_DELAY"]),
+            "dep_delay": num(row["DEP_DELAY"], None),
+            "arr_delay": num(row["ARR_DELAY"], None),
             "cancelled": int(num(row["CANCELLED"], 0)),
             "diverted": int(num(row["DIVERTED"], 0)),
             "distance": int(num(row["DISTANCE"], 0)),
@@ -116,76 +124,91 @@ def read_offset(path: Path) -> dict:
         return {}
 
 
-def write_offset(path: Path, last_src: dt.datetime | None, last_id: str | None, written: int, finished: bool) -> None:
-    payload = {
-        "last_source_time": last_src.isoformat() if last_src else None,
-        "last_event_id": last_id,
-        "written": written,
-        "finished": finished,
-        "updated_at": iso_z(dt.datetime.now(dt.timezone.utc)),
-    }
+def history(df, path):
+    files = sorted(path.glob("*.parquet"))
+    if not files:
+        log("缺少历史天气，天气字段将留空")
+        return {}
+    days = ds.field("fl_date")
+    table = ds.dataset(files, format="parquet").to_table(
+        columns=["origin", "fl_date", "dep_hour", "visib", "wind", "flight_category"],
+        filter=(days >= df.FL_DATE.min()) & (days <= df.FL_DATE.max()))
+    result = {}
+    for r in table.to_pylist():
+        key = (r["origin"], r["fl_date"], r["dep_hour"])
+        result[key] = {"visib": num(r["visib"], None), "wind": num(r["wind"], None),
+                       "flight_category": r["flight_category"]}
+    return result
+
+
+def save(path, state):
+    state["updated_at"] = iso_z(dt.datetime.now(dt.timezone.utc))
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps(state, allow_nan=False), encoding="utf-8")
     tmp.replace(path)
 
 
-def replay(df: pd.DataFrame, out_path: Path, offset_path: Path, speedup: float, limit: int | None, loop: bool) -> None:
+def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=False):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     offset_path.parent.mkdir(parents=True, exist_ok=True)
-
-    while True:
-        offset = read_offset(offset_path)
-        last_src = pd.Timestamp(offset["last_source_time"]) if offset.get("last_source_time") else None
-        last_id = offset.get("last_event_id")
-        if offset.get("finished") and not loop:
-            log("偏移文件标记已完成；如需继续请加 --reset 或 --loop")
-            return
-
-        batch_min = df["source_dt"].min()
-        run_start = dt.datetime.now(dt.timezone.utc)
-        written = 0
-        started = False
-        last_written_src = None
-        last_written_id = None
-
-        with open(out_path, "a", encoding="utf-8") as fh:
-            for _, row in df.iterrows():
-                src = row["source_dt"]
-                if not started:
-                    if last_src is not None and (src < last_src or (src == last_src and row["event_id"] <= (last_id or ""))):
-                        continue
-                    started = True
-                elapsed = (src - batch_min).total_seconds() / speedup
-                target = run_start + dt.timedelta(seconds=elapsed)
-                delay = (target - dt.datetime.now(dt.timezone.utc)).total_seconds()
-                if delay > 0:
-                    time.sleep(delay)
-                event = build_event(row, target)
-                fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
-                fh.flush()
-                written += 1
-                last_written_src = src.to_pydatetime()
-                last_written_id = row["event_id"]
-                write_offset(offset_path, last_written_src, last_written_id, written, False)
-                if written % 1000 == 0:
-                    log(f"已回放 {written:,} 条（{row['FL_DATE']} {row['crs_dep_time']}）")
-                if limit and written >= limit:
-                    break
-
-        write_offset(
-            offset_path,
-            last_written_src if written else last_src,
-            last_written_id if written else last_id,
-            written,
-            bool(written and not limit and not loop),
-        )
-        log(f"本轮结束，写入 {written:,} 条 → {out_path}")
-        if not loop or limit:
-            return
-        log("--loop：2 秒后从头开始")
-        time.sleep(2)
-        if offset_path.exists():
-            offset_path.unlink()
+    weather = weather or {}
+    with out_path.open("a", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = {} if reset else read_offset(offset_path)
+        if state.get("finished"):
+            if not loop:
+                log("已完成，重新开始请使用 --reset")
+                return
+            state = {}
+        if state and not state.get("run_id"):
+            raise SystemExit("旧版偏移文件，请使用 --reset 开始独立批次")
+        if not state and offset_path.exists() and not reset and not loop:
+            raise SystemExit("偏移文件损坏，请检查后使用 --reset")
+        digest = hashlib.sha256(pd.util.hash_pandas_object(df, index=False).values.tobytes()).hexdigest()
+        signature = [str(df.source_dt.min()), str(df.source_dt.max()), len(df), str(out_path.resolve()), digest]
+        if state and state["range"] != signature:
+            raise SystemExit("回放范围变化，请使用 --reset")
+        while True:
+            if not state:
+                state = dict(run_id=uuid.uuid4().hex, range=signature, written=0, total=len(df),
+                             started_at=iso_z(dt.datetime.now(dt.timezone.utc)), finished=False,
+                             weather_matches=0)
+            start = state["written"]
+            stop = min(start + limit, len(df)) if limit else len(df)
+            state.update(speedup=speedup, status="RUNNING", resumed_at=iso_z(dt.datetime.now(dt.timezone.utc)))
+            save(offset_path, state)
+            try:
+                anchor = df.iloc[start].source_dt
+                clock = time.monotonic()
+                for i in range(start, stop):
+                    row = df.iloc[i]
+                    src = row.source_dt
+                    target = clock + (src - anchor).total_seconds() / speedup
+                    while (wait := target - time.monotonic()) > 0:
+                        time.sleep(min(wait, 5))
+                        if wait > 5:
+                            save(offset_path, state)
+                    event = build_event(row, dt.datetime.now(dt.timezone.utc))
+                    obs = weather.get((row.ORIGIN, row.FL_DATE, src.hour))
+                    event.update(run_id=state["run_id"], seq=i + 1, weather=obs)
+                    fh.write(json.dumps(event, allow_nan=False) + "\n")
+                    fh.flush()
+                    state.update(written=i + 1, last_source_time=event["source_time"],
+                                 last_event_id=event["event_id"], last_sent_at=event["event_time"],
+                                 weather_matches=state["weather_matches"] + int(obs is not None),
+                                 finished=i + 1 == len(df))
+                    save(offset_path, state)
+            except (KeyboardInterrupt, Exception) as exc:
+                state["status"] = "PAUSED" if isinstance(exc, KeyboardInterrupt) else "FAILED"
+                save(offset_path, state)
+                raise
+            state["status"] = "FINISHED" if state["finished"] else "PAUSED"
+            save(offset_path, state)
+            log(f"{state['run_id']} {state['status']} {stop}/{len(df)}")
+            if not loop or limit:
+                return
+            time.sleep(2)
+            state = {}
 
 
 def main() -> int:
@@ -200,20 +223,14 @@ def main() -> int:
     ap.add_argument("--reset", action="store_true")
     ap.add_argument("--output", default=DEFAULT_OUT)
     ap.add_argument("--offset-file", default=DEFAULT_OFFSET)
+    ap.add_argument("--weather-dir", type=Path, default=PROJECT_DIR / "data/weather/parts")
     args = ap.parse_args()
 
-    if args.speedup <= 0:
-        raise SystemExit("--speedup 必须 > 0")
-    offset_path = Path(args.offset_file)
-    if args.reset and offset_path.exists():
-        offset_path.unlink()
-        log("已重置偏移文件")
-    if args.reset:
-        Path(args.output).write_text("", encoding="utf-8")
-        log("已清空输出日志")
-
+    if not math.isfinite(args.speedup) or args.speedup <= 0 or (args.limit is not None and args.limit <= 0):
+        ap.error("倍速和条数必须为正数")
     df = load_rows(Path(args.csv), args.start_date, args.end_date)
-    replay(df, Path(args.output), offset_path, args.speedup, args.limit, args.loop)
+    replay(df, Path(args.output), Path(args.offset_file), args.speedup, args.limit, args.loop,
+           history(df, args.weather_dir), args.reset)
     return 0
 
 

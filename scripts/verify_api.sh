@@ -17,6 +17,7 @@ check() {
   fi
 }
 
+check "realtime/snapshot" "/api/realtime/snapshot"
 check "realtime/kpi" "/api/realtime/kpi"
 check "realtime/trend" "/api/realtime/trend?minutes=60"
 check "airports/rank" "/api/airports/rank?limit=5"

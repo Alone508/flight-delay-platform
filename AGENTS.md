@@ -8,9 +8,16 @@
 
 ## 数据流与业务口径
 
-### 回放、采集和实时监测
+### 历史回放与实时链路
 
-1. `collector/flight_replay.py` 将历史 CSV 转成逐行 JSON，写入 `data/logs/flight_events.log`。保留原计划时间 source_time，按回放速率映射到 event_time。当前航班数据来自历史模拟。
+- 回放和无批次实时事件共享 Flume、Kafka 和 Spark 进程，查询及检查点分开。先读 `docs/PRED.md`。有 run_id 的事件使用 source_time（机场当地计划时间）统计，不能按发送倍速压缩业务窗口，也不要补当前天气。历史天气来自 data/weather/parts 的机场小时 Parquet。
+- `collector/flight_replay.py` 原子更新 flight_events.offset，默认续播，--reset 开新批次且保留 Taildir 日志。保留 run_id 与 seq 保证重试幂等。旧偏移文件需显式 --reset。禁止用生产日志和位点做隔离测试。
+- `scripts/start-streaming.sh` 检查并按需加载 `sql/replay.sql`。Spark replay 查询使用原 checkpoint 加 _replay，`replay_windows.py` 在同一事务内基于 replay_event 及 replay_kpi 视图重算告警，提交前同步 HBase、Parquet。HBase 机场键增加 run_id 前缀，Parquet 按批次保留快照。不要把多次更新直接相加。
+- Dashboard 每 10 秒取 /api/realtime/snapshot，通过 offset 定位批次，统计最近 60 个业务分钟。回放告警至少 5 个有效样本，生命周期按业务时间重算。无新版批次时兼容原实时查询。开发验证用 `.venv/bin/python scripts/test_replay.py`，暂停或完成后用 `.venv/bin/python scripts/verify_replay.py` 对账。
+
+### 采集与无批次实时统计
+
+1. `collector/flight_replay.py` 将历史 CSV 转成逐行 JSON，写入 `data/logs/flight_events.log`。保留原计划时间 source_time，event_time 记录实际 UTC 发送时间。当前航班数据来自历史模拟。
 2. `collector/weather_collector.py` 写 weather_events.log 并单独更新 MySQL weather_latest。两个 `flume/*-agent.conf` 用 Taildir 读日志，各自通过两个独立 channel 广播到 Kafka（flight-events、weather-events）和 HDFS（/flight/ods/events、/flight/ods/weather）。合并 channel 会导致两个 sink 竞争消费。
 3. `spark/streaming/realtime_kpi.py` 消费 flight-events 的 flight_status。按 event_time 一分钟窗口和始发机场聚合，水印 5 分钟，默认每 10 秒触发。起飞延误 dep_delay ≥ 15 分钟计入延误，有效样本 eligible 仅含未取消且起飞延误有值的航班。departures 为有效数加取消数，准点率和告警比例用 eligible 作分母，空窗口由 API 返回空值。每批查 weather_latest 补充天气，天气缺失时仍可产出 KPI。
 4. 平均起飞延误 > 30 分钟或延误占比 > 30% 触发 WARN，超过 60 分钟或 50% 升为 CRITICAL。在同一 MySQL 事务中先 upsert ads_realtime_kpi 锁定机场分钟行，再更新该窗口唯一的当前告警，恢复后标记 RECOVERED。API 仅展示最新分钟仍越界的机场。Spark 还将完整窗口快照写 HBase airport_realtime（m），HDFS /flight/dws/realtime_kpi 仍为追加快照，不能直接累加。
@@ -27,7 +34,7 @@
 ## 接口与页面
 
 - `api/src/main/java/com/flight/api/` 使用 Spring Boot 2.7.18。controller 接收参数，QueryService 用 JdbcTemplate 参数化查询 MySQL flight_delay。沿用 ApiResponse 的 code、message、data 和全局异常处理。Vue 3 + Vue Router + ECharts 页面在 `web/src/views/`，统一经 `web/src/api.js` 的 Axios 调用，Vite 代理 /api，code 为 0 时解包 data。
-- Dashboard 每 10 秒刷新，KPI 取全表最大 stat_time，趋势从该时间向前回看，停止回放后仍可显示旧数据。Analysis 的机场和航司榜取最新月份。Prediction 读预测和指标。
+- 无新版回放时，KPI 取全表最大 stat_time，趋势从该时间向前回看，停止回放后仍可显示旧数据。Analysis 的机场和航司榜取最新月份。Prediction 读预测和指标。
 - Flights 先查 `ads_flight_list.py` 生成的 MySQL 分页索引（默认 2019-01-01 至 01-10，延误筛选用 arr_delay），再按 rowkey 请求 HBaseService。HBase REST 8085 读取整行并解码 Base64 Cell，避免使用 info:*。
 - 明细键为 `fl_date|origin|fl_number|crs_dep_time`，时间保留四位，前端 URL 编码。键中没有航司，区别于 DWD 去重键。修改时联查索引、实时 sink、`collector/backfill_hbase_detail.py`、明细接口和验收样例。扩展列表日期需核实 HBase 覆盖范围。
 - 字段变更从生产端跟到消费端，检查事件 schema、`sql/mysql_schema.sql`、`sql/hbase_create.hbase`、写入作业、服务查询和页面字段。已有表需单独考虑迁移。

@@ -3,9 +3,24 @@
     <div class="page-head">
       <div>
         <h2>实时监控大屏</h2>
-        <p>Kafka → Spark Structured Streaming → MySQL / HDFS · 每 10 秒刷新</p>
+        <p>{{ info.run_id ? '历史回放 · 机场当地计划时间 · 最近 60 分钟' : '实时链路 · 最新分钟' }} · 每 10 秒刷新</p>
       </div>
-      <div class="muted" v-if="lastUpdate">数据时间 {{ lastUpdate }}</div>
+      <div class="muted">{{ lastUpdate ? '统计截至 ' + lastUpdate : '等待数据' }}</div>
+    </div>
+
+    <div class="card replay" role="status">
+      <strong :class="{ warning: error || ['INTERRUPTED','STALE','FAILED','INCONSISTENT'].includes(info.status) }">
+        {{ error ? '接口异常' : labels[info.status] || '加载中' }}
+      </strong>
+      <template v-if="info.run_id">
+        <span>批次 {{ info.run_id.slice(0, 8) }} · {{ info.speedup }}×</span>
+        <span>发送 {{ info.written }} / {{ info.total }}（{{ (100 * info.written / info.total).toFixed(1) }}%）</span>
+        <span>入库 {{ info.received }} · 待同步 {{ info.pending }}</span>
+        <span>历史天气匹配 {{ info.weather_matches }} / {{ info.received }}</span>
+        <span v-if="info.last_source_time">回放至 {{ info.last_source_time.replace('T', ' ') }}</span>
+        <progress :value="info.received" :max="info.total" aria-label="入库进度"></progress>
+      </template>
+      <span v-if="info.age != null">距最近入库 {{ info.age }} 秒</span>
     </div>
 
     <div v-if="error" class="card" style="border-color: rgba(255,93,108,.5); color: var(--red)">
@@ -47,16 +62,17 @@
     </div>
 
     <div class="card">
-      <h3>实时告警（最新分钟）</h3>
+      <h3>{{ info.run_id ? '回放告警 · 60 分钟内至少 5 个有效样本' : '实时告警（最新分钟）' }}</h3>
       <div v-if="!alerts.length" class="empty">暂无告警</div>
       <table v-else class="table">
-        <thead><tr><th>时间</th><th>机场</th><th>级别</th><th>原因</th><th>平均延误</th><th>延误比例</th></tr></thead>
+        <thead><tr><th>时间</th><th>机场</th><th>级别</th><th>{{ info.run_id ? '最近触发情况' : '原因' }}</th><th v-if="info.run_id">恢复时间</th><th>平均延误</th><th>延误比例</th></tr></thead>
         <tbody>
           <tr v-for="a in alerts" :key="a.id">
             <td class="mono">{{ String(a.alert_time).replace('T', ' ') }}</td>
             <td>{{ a.airport }}</td>
             <td><span class="tag" :class="a.level">{{ a.level }}</span></td>
-            <td class="muted">{{ a.reason }}</td>
+            <td class="muted">{{ info.run_id ? a.samples + ' 样本 · ' + a.triggers + ' 次 · 最高 ' + a.peak_level : a.reason }}</td>
+            <td v-if="info.run_id">{{ a.recovered_at ? a.recovered_at.replace('T', ' ') : '持续中' }}</td>
             <td>{{ Number(a.avg_delay).toFixed(1) }} min</td>
             <td>{{ (Number(a.delayed_ratio) * 100).toFixed(1) }}%</td>
           </tr>
@@ -71,6 +87,12 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { api } from '../api'
 
+const info = ref({})
+const labels = {
+  WAITING: '等待数据', LIVE: '实时运行中', RUNNING: '回放中', PAUSED: '已暂停',
+  FINISHED: '回放完成', DRAINING: '等待入库', INTERRUPTED: '回放中断',
+  STALE: '数据已过期', FAILED: '回放失败', INCONSISTENT: '数量异常'
+}
 const kpi = ref([])
 const trend = ref([])
 const alerts = ref([])
@@ -156,20 +178,27 @@ function renderMap() {
   })
 }
 
+let loading = false
 async function load() {
+  if (loading) return
+  loading = true
   try {
-    const [k, a, t] = await Promise.all([api.realtimeKpi(), api.alerts(10), api.trend(60)])
+    const snapshot = await api.snapshot()
+    info.value = snapshot
+    const { kpi: k, alerts: a, trend: t } = snapshot
     kpi.value = k || []
     alerts.value = a || []
     trend.value = t || []
     error.value = ''
-    const latest = kpi.value.reduce((m, x) => (String(x.stat_time || '') > m ? String(x.stat_time) : m), '')
+    const latest = snapshot.business_time || kpi.value.reduce((m, x) => (String(x.stat_time || '') > m ? String(x.stat_time) : m), '')
     lastUpdate.value = latest ? latest.replace('T', ' ').slice(0, 19) : ''
     await nextTick()
     renderTrend()
     renderMap()
   } catch (e) {
     error.value = '接口请求失败：' + e.message + '（请确认 Spring Boot API 与回放已启动）'
+  } finally {
+    loading = false
   }
 }
 
@@ -194,3 +223,10 @@ onUnmounted(() => {
   mapChart?.dispose()
 })
 </script>
+
+<style scoped>
+.replay { display: flex; align-items: center; gap: 10px 22px; flex-wrap: wrap; margin-bottom: 16px; font-size: 14px; }
+.replay strong { color: #35e0d0; }
+.replay strong.warning { color: var(--amber); }
+.replay progress { flex: 1; min-width: 100px; accent-color: #35e0d0; }
+</style>

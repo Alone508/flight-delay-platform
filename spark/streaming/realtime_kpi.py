@@ -26,6 +26,12 @@ MYSQL_DB = os.environ.get("MYSQL_DATABASE", "flight_delay")
 HDFS_OUT = "hdfs://localhost:9000/flight/dws/realtime_kpi"
 
 EVENT_SCHEMA = T.StructType([
+    T.StructField("run_id", T.StringType()),
+    T.StructField("seq", T.IntegerType()),
+    T.StructField("weather", T.StructType([
+        T.StructField("wind", T.DoubleType()), T.StructField("visib", T.DoubleType()),
+        T.StructField("flight_category", T.StringType()),
+    ])),
     T.StructField("event_id", T.StringType()),
     T.StructField("event_type", T.StringType()),
     T.StructField("event_time", T.TimestampType()),
@@ -199,6 +205,7 @@ def main() -> None:
     ap.add_argument("--bootstrap-servers", default="localhost:9092")
     ap.add_argument("--topic", default="flight-events")
     ap.add_argument("--checkpoint", default="hdfs://localhost:9000/flight/checkpoint/realtime")
+    ap.add_argument("--replay-output", default="hdfs://localhost:9000/flight/dws/replay_kpi")
     ap.add_argument("--trigger", default="10 seconds")
     ap.add_argument("--starting-offsets", default="latest", choices=["latest", "earliest"])
     ap.add_argument("--timeout", type=int, default=0, help="秒；0 表示一直运行")
@@ -224,7 +231,22 @@ def main() -> None:
         F.from_json(F.col("value").cast("string"), EVENT_SCHEMA).alias("e")
     ).select("e.*")
 
-    agg = aggregate(parsed)
+    from replay_windows import process
+
+    # Independent checkpoint: old wall-clock watermarks must never discard a historical run.
+    replay = (spark.readStream.format("kafka")
+              .option("kafka.bootstrap.servers", args.bootstrap_servers)
+              .option("subscribe", args.topic).option("startingOffsets", "earliest")
+              .option("maxOffsetsPerTrigger", 5000).load()
+              .select(F.from_json(F.col("value").cast("string"), EVENT_SCHEMA).alias("e"))
+              .select("e.*").filter(F.col("run_id").isNotNull() & (F.col("event_type") == "flight_status"))
+              .withColumn("source_minute", F.date_trunc("minute", "source_time")))
+    replay_query = (replay.writeStream
+                    .option("checkpointLocation", args.checkpoint.rstrip("/") + "_replay")
+                    .trigger(processingTime=args.trigger)
+                    .foreachBatch(lambda df, i: process(df, i, mysql_conn, alert_level, write_airports, args.replay_output))
+                    .start())
+    agg = aggregate(parsed.filter(F.col("run_id").isNull()))
 
     query = (
         agg.writeStream.outputMode("update")
@@ -235,12 +257,13 @@ def main() -> None:
     )
     print(f"[realtime] started query={query.id} checkpoint={args.checkpoint}", flush=True)
     if args.timeout > 0:
-        query.awaitTermination(args.timeout)
+        spark.streams.awaitAnyTermination(args.timeout)
+        replay_query.stop()
         if query.isActive:
             query.stop()
         print("[realtime] stopped by timeout", flush=True)
     else:
-        query.awaitTermination()
+        spark.streams.awaitAnyTermination()
 
 
 if __name__ == "__main__":
