@@ -33,6 +33,12 @@ public class ReplayService {
         this.offset = Paths.get(path);
     }
 
+    public String predictionRun() throws IOException {
+        if (!Files.exists(offset)) return "live";
+        JsonNode state = mapper.readTree(offset.toFile());
+        return state.path("predict").asBoolean() ? state.path("run_id").asText() : "live";
+    }
+
     private long age(JsonNode state, String field) {
         return Math.max(0, Duration.between(OffsetDateTime.parse(state.path(field).asText()).toInstant(), Instant.now()).getSeconds());
     }

@@ -3,11 +3,13 @@
     <div class="page-head">
       <div>
         <h2>预测与模型</h2>
-        <p>离线评测：2023 测试集模型打分（非实时预测）· 2019-2021 训练 / 2022 验证 · 目标编码仅用训练集</p>
+        <p>实时预测与离线模型评测 · 两种结果独立展示</p>
       </div>
-      <div class="muted" v-if="latest">当前模型：{{ latest.model_name }} · {{ latest.model_version }}</div>
+      <div class="muted" v-if="latest">离线模型：{{ latest.model_name }} · {{ latest.model_version }}</div>
     </div>
 
+    <Preflight />
+    <h3>离线评测 · 2019–2021 训练 / 2022 验证 / 2023 测试</h3>
     <div v-if="error" class="card" style="border-color: rgba(255,93,108,.5); color: var(--red)">{{ error }}</div>
 
     <div class="grid cards" style="margin-bottom: 16px" v-if="latest">
@@ -70,6 +72,7 @@
 </template>
 
 <script setup>
+import Preflight from './Preflight.vue'
 import { nextTick, onMounted, onUnmounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { api } from '../api'

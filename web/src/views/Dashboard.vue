@@ -50,6 +50,8 @@
       </div>
     </div>
 
+    <Preflight compact />
+
     <div class="grid" style="grid-template-columns: 1.25fr 1fr; margin-bottom: 16px">
       <div class="card chart-card">
         <h3>近 60 分钟趋势</h3>
@@ -83,6 +85,7 @@
 </template>
 
 <script setup>
+import Preflight from './Preflight.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { api } from '../api'

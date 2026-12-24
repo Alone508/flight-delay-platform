@@ -1,0 +1,117 @@
+"""Low-latency inference for the exported Spark ML binary logistic regression."""
+import datetime as dt
+import json
+import math
+import os
+from contextlib import closing
+from pathlib import Path
+
+import mysql.connector
+from kafka import KafkaConsumer
+
+DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/preflight-lr-v1.json"
+
+
+def utc(text):
+    stamp = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("UTC timestamp requires an offset")
+    return stamp.astimezone(dt.timezone.utc).replace(tzinfo=None)
+
+
+def features(event):
+    f = event["flight"]
+    scheduled = dt.datetime.fromisoformat(event["scheduled_time"])
+    issued = dt.datetime.fromisoformat(event["source_time"])
+    lead = event["lead"]
+    if lead not in (120, 30) or scheduled - issued != dt.timedelta(minutes=lead):
+        raise ValueError("invalid forecast horizon")
+    weather = event.get("weather") or {}
+    if weather:
+        expected = issued.replace(minute=0, second=0, microsecond=0) - dt.timedelta(hours=1)
+        if dt.datetime.fromisoformat(event["weather_at"]) != expected:
+            raise ValueError("weather must refer to the last completed hour")
+    return dict(airline=f["airline"], origin=f["origin"], dest=f["dest"],
+                hour=str(scheduled.hour), weekday=str(scheduled.weekday()), month=str(scheduled.month),
+                distance=f["distance"], duration=f["crs_elapsed_time"], scheduled=f["scheduled"],
+                wind=weather.get("wind") or 0., precip=weather.get("precip") or 0.,
+                weather_missing=int(weather.get("wind") is None))
+
+
+def probability(model, x):
+    z = model["intercept"] + sum(x[k] * v for k, v in model["numeric"].items())
+    z += sum(v.get(x[k], 0.) for k, v in model["categories"].items())
+    if not math.isfinite(z):
+        raise ValueError("non-finite input")
+    return 1 / (1 + math.exp(-max(-700., z)))
+
+
+def apply(cur, event, model):
+    run, seq = event.get("run_id") or "live", event["seq"]
+    sent = utc(event["event_time"])
+    flight = event["flight"]
+    if event["event_type"] == "flight_plan":
+        if event["scheduled_time"][:10] < model["valid_from"]:
+            raise ValueError("event predates holdout period")
+        x = features(event)
+        speed = float(event["speedup"]) if run != "live" else 1.
+        if not math.isfinite(speed) or speed <= 0:
+            raise ValueError("invalid clock rate")
+        deadline = (sent + dt.timedelta(minutes=event["lead"] / speed)
+                    if run != "live" else utc(event["departure_utc"]))
+        cur.execute(
+            "INSERT INTO preflight_score (run_id,seq,horizon,airline,fl_number,origin,dest,scheduled_time,"
+            "issued_for,scored_at,deadline,speedup,model_version,score,threshold,features) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(6),%s,%s,%s,%s,%s,%s) "
+            "ON DUPLICATE KEY UPDATE seq=VALUES(seq)",
+            (run, seq, event["lead"], x["airline"], flight["fl_number"], x["origin"], x["dest"],
+             event["scheduled_time"], event["source_time"], deadline, speed, model["version"],
+             probability(model, x), model["threshold"], json.dumps(x, allow_nan=False)))
+    elif event["event_type"] == "flight_status":
+        cur.execute("INSERT INTO preflight_outcome (run_id,seq,departure_marker) VALUES (%s,%s,%s) "
+                    "ON DUPLICATE KEY UPDATE departure_marker=COALESCE(departure_marker,VALUES(departure_marker))",
+                    (run, seq, sent))
+    else:
+        cur.execute("INSERT INTO preflight_outcome (run_id,seq,result_at,arr_delay,cancelled,diverted) "
+                    "VALUES (%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE "
+                    "arr_delay=IF(result_at IS NULL,VALUES(arr_delay),arr_delay),"
+                    "cancelled=IF(result_at IS NULL,VALUES(cancelled),cancelled),"
+                    "diverted=IF(result_at IS NULL,VALUES(diverted),diverted),"
+                    "result_at=COALESCE(result_at,VALUES(result_at))",
+                    (run, seq, sent, flight.get("arr_delay"), flight["cancelled"], flight["diverted"]))
+
+
+def connect():
+    return mysql.connector.connect(host=os.getenv("MYSQL_HOST", "127.0.0.1"),
+        port=int(os.getenv("MYSQL_PORT", "3306")), database=os.getenv("MYSQL_DATABASE", "flight_delay"),
+        user=os.getenv("MYSQL_FLIGHT_USER", "flight"), password=os.environ["MYSQL_FLIGHT_PASSWORD"])
+
+
+def main():
+    model = json.loads(Path(os.getenv("PREFLIGHT_MODEL", DEFAULT_MODEL)).read_text())
+    if model["schema"] != 1 or not 0 < model["threshold"] < 1:
+        raise ValueError("unsupported model")
+    consumer = KafkaConsumer(os.getenv("PREFLIGHT_TOPIC", "flight-events"),
+                             bootstrap_servers="localhost:9092", group_id=os.getenv("PREFLIGHT_GROUP", "preflight-v1"),
+                             auto_offset_reset="earliest", enable_auto_commit=False, value_deserializer=json.loads)
+    print("serving", model["version"], flush=True)
+    try:
+        while True:
+            batch = consumer.poll(timeout_ms=250, max_records=500)
+            if not batch:
+                continue
+            events = [m.value for messages in batch.values() for m in messages
+                      if m.value.get("event_type") in ("flight_plan", "flight_result") or
+                      (m.value.get("event_type") == "flight_status" and m.value.get("forecast"))]
+            if events:
+                with closing(connect()) as conn, closing(conn.cursor()) as cur:
+                    for event in events:
+                        apply(cur, event, model)
+                    conn.commit()
+            consumer.commit()
+    finally:
+        consumer.close(autocommit=False)
+
+
+if __name__ == "__main__":
+    main()

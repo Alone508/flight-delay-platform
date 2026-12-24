@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/env.sh"
 LOGDIR=$PROJECT_DIR/data/logs
 
-for name in realtime_kpi hbase_sink hbase-thrift; do
+for name in preflight realtime_kpi hbase_sink hbase-thrift; do
   pidfile="$LOGDIR/$name.pid"
   if [ -f "$pidfile" ]; then
     pid=$(cat "$pidfile")

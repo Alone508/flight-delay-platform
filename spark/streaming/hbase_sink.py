@@ -67,7 +67,9 @@ def consume(consumer, args):
             for msg in messages:
                 offsets[partition] = OffsetAndMetadata(msg.offset + 1, "", -1)
                 event = msg.value
-                if event.get("event_type") != "flight_status":
+                # In forecast mode the status event deliberately omits the arrival result.
+                detail_type = "flight_result" if event.get("forecast") else "flight_status"
+                if event.get("event_type") != detail_type:
                     continue
                 f = event.get("flight") or {}
                 fl_date = f.get("fl_date")

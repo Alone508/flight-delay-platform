@@ -105,6 +105,35 @@ public class QueryService {
                 "GROUP BY k.stat_time, k.airport ORDER BY avg_delay DESC, id DESC LIMIT ?", limit);
     }
 
+    @org.springframework.transaction.annotation.Transactional(readOnly = true)
+    public Map<String, Object> preflight(String run) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("run_id", run);
+        // A newer 30-minute estimate supersedes the 120-minute one, even after a downgrade.
+        String current = "WITH current_scores AS (SELECT e.*, ROW_NUMBER() OVER " +
+                "(PARTITION BY seq ORDER BY horizon ASC) rn FROM preflight_evaluation e " +
+                "WHERE run_id=? AND timely=1 AND result_at IS NULL AND departure_marker IS NULL " +
+                "AND deadline>UTC_TIMESTAMP(6)) ";
+        data.put("upcoming", jdbc.queryForList(current +
+                "SELECT seq,airline,fl_number,origin,dest,scheduled_time,horizon,score,threshold,model_version, " +
+                "scored_at,minutes_ahead,CASE WHEN score>=2*threshold THEN 'CRITICAL' " +
+                "WHEN warned THEN 'WARN' ELSE 'LOW' END risk, COUNT(*) OVER() active_count, " +
+                "SUM(warned) OVER() alert_count FROM current_scores WHERE rn=1 ORDER BY score DESC,seq LIMIT 30", run));
+        data.put("metrics", jdbc.queryForList(
+                "SELECT model_version,horizon,threshold,COUNT(*) scored,SUM(1-timely) late, " +
+                "SUM(timely AND warned) warnings, SUM(timely AND actual IS NOT NULL) evaluated, " +
+                "SUM(timely AND actual IS NOT NULL AND warned) predicted_positive, " +
+                "SUM(IF(timely AND actual=1,1,0)) positives,SUM(IF(timely AND actual=1 AND warned,1,0)) hits, " +
+                "AVG(IF(timely AND warned, minutes_ahead,NULL)) avg_lead " +
+                "FROM preflight_evaluation WHERE run_id=? GROUP BY model_version,horizon,threshold " +
+                "ORDER BY MAX(scored_at) DESC,horizon DESC", run));
+        data.put("results", jdbc.queryForList(
+                "SELECT seq,airline,fl_number,origin,dest,horizon,score,warned,timely,actual,cancelled,diverted," +
+                "arr_delay,minutes_ahead,result_at FROM preflight_evaluation WHERE run_id=? AND result_at IS NOT NULL " +
+                "ORDER BY result_at DESC,seq,horizon DESC LIMIT 20", run));
+        return data;
+    }
+
     public List<Map<String, Object>> predictionsTop(int limit) {
         return jdbc.queryForList(
                 "SELECT fl_date, airline_code, fl_number, origin, dest, crs_dep_time, " +

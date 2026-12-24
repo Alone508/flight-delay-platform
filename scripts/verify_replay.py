@@ -12,10 +12,35 @@ sys.path.insert(0, str(ROOT))
 from spark.streaming.realtime_kpi import mysql_conn
 
 
+def audit_predictions(cur, state):
+    errors = []
+    run = state["run_id"]
+    cur.execute("SELECT COUNT(*) n, SUM(timely=0) late, SUM(score<0 OR score>1 OR "
+                "TIMESTAMPDIFF(MINUTE,issued_for,scheduled_time)<>horizon) invalid "
+                "FROM preflight_evaluation WHERE run_id=%s", (run,))
+    scores = cur.fetchone()
+    if scores["n"] != state["plans"] or scores["invalid"]:
+        errors.append(f"plan count or score error: {scores}, sent={state['plans']}")
+    cur.execute("SELECT COUNT(departure_marker) departures,COUNT(result_at) results "
+                "FROM preflight_outcome WHERE run_id=%s", (run,))
+    outcomes = cur.fetchone()
+    if outcomes["departures"] != state["written"] or outcomes["results"] != state["results"]:
+        errors.append(f"forecast outcome mismatch: {outcomes}")
+    if state["finished"]:
+        cur.execute("SELECT seq FROM preflight_evaluation WHERE run_id=%s GROUP BY seq "
+                    "HAVING COUNT(*)<>2 OR COUNT(result_at)<>2 OR COUNT(departure_marker)<>2 LIMIT 1", (run,))
+        if cur.fetchone() or scores["n"] != 2 * state["total"]:
+            errors.append("incomplete plan/result pairs")
+    print(f"forecast scores={scores['n']} late={scores['late'] or 0} results={outcomes['results']}")
+    return errors
+
+
 def audit(conn, table, state, parquet=None):
     errors = []
     run = state["run_id"]
     with closing(conn.cursor(dictionary=True)) as cur:
+        if state.get("predict"):
+            errors.extend(audit_predictions(cur, state))
         cur.execute("SELECT COUNT(*) n, MIN(seq) lo, MAX(seq) hi, SUM(weather_matched) weather "
                     "FROM replay_event WHERE run_id=%s", (run,))
         facts = cur.fetchone()

@@ -13,6 +13,10 @@ if ! MYSQL_PWD="$MYSQL_FLIGHT_PASSWORD" mysql "${mysql_args[@]}" -e 'SELECT 1 FR
   MYSQL_PWD="$MYSQL_FLIGHT_PASSWORD" mysql "${mysql_args[@]}" < "$PROJECT_DIR/sql/replay.sql"
 fi
 
+if ! MYSQL_PWD="$MYSQL_FLIGHT_PASSWORD" mysql "${mysql_args[@]}" -e 'SELECT 1 FROM preflight_evaluation LIMIT 0' 2>/dev/null; then
+  MYSQL_PWD="$MYSQL_FLIGHT_PASSWORD" mysql "${mysql_args[@]}" < "$PROJECT_DIR/sql/preflight.sql"
+fi
+
 # 1) HBase Thrift
 if ! ss -ltn 2>/dev/null | grep -q ':9090 '; then
   nohup "$HBASE_HOME/bin/hbase" thrift start -p 9090 > "$LOGDIR/hbase-thrift.out" 2>&1 &
@@ -43,6 +47,14 @@ else
   echo "hbase_sink started (pid $!)"
 fi
 
+# Separate group so the Spark trigger interval cannot consume the warning lead time.
+if [ -f "$LOGDIR/preflight.pid" ] && kill -0 "$(cat "$LOGDIR/preflight.pid")" 2>/dev/null; then
+  echo "preflight already running"
+else
+  nohup "$PROJECT_DIR/.venv/bin/python" -I -u "$PROJECT_DIR/spark/streaming/preflight.py" > "$LOGDIR/preflight.out" 2>&1 &
+  echo $! > "$LOGDIR/preflight.pid"
+fi
 sleep 5
+kill -0 "$(cat "$LOGDIR/preflight.pid")" || { tail "$LOGDIR/preflight.out"; exit 1; }
 jps -l | grep -E 'SparkSubmit|ThriftServer' || true
 echo "OK"

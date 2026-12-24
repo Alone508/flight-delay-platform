@@ -1,5 +1,32 @@
 # 回放监测与阈值告警
 
+## 航班级起飞前预测
+
+运行 `scripts/demo.sh` 可体验完整流程。只启动服务时执行 `scripts/start-all.sh --with-streaming` 和 `scripts/start-app.sh`。日志为 data/logs/preflight.out。没有计划数据时不生成预警。
+
+### 事件与时间
+
+- `--predict` 在普通回放上增加计划和到达结果，使用 2023 年起的数据。每架航班按计划时间前 120、30 分钟发送两条 flight_plan。只使用计划数据、同机场同小时计划量及各预测时点前最近一个完整小时的始发地天气，缺失时使用缺失标记。历史观测可用时间为回放假设，真实供应方需保证该小时数据当时已发布。
+- flight_status 仍按原规则在计划起飞时发送，作为统计事件和预警截止标记，不含到达延误。flight_result 在计划起飞时间加计划耗时、再加实际到达延误时发出（至少 1 分钟，取消则随起飞标记发出）。这是模拟的结果可用时间，按始发地时钟表示。最后一架起飞后仍需等待结果。统计进度按起飞事件计，续播位置按所有事件计。
+- 评分消息走现有 Flume → Kafka flight-events。preflight-v1 独立消费组直接使用已导出的 MLlib LR 权重，无需等待 10 秒 Spark 统计微批。MySQL preflight_score 按 run_id、seq、horizon 保留首条评分和输入特征。preflight_outcome 独立接收起飞和结果，允许乱序。preflight_evaluation 关联二者。HBase 明细在结果事件到达后写入。
+- `GET /api/predictions/realtime` 读取当前预测回放，否则读取 live。可用 `?live=true` 强制读取外部计划。默认回放读取 flight_events.offset。大屏与预测页每 3 秒刷新，预警在页面内展示，不外发消息。
+- 评分时间以数据库 UTC 时钟为准。回放截止时间按计划消息发送时刻加名义提前量除以倍速估算，并取实际发送的起飞标记和到达结果中最早的时间。评分逾期不发预警，不计入效果。页面报告评分时的业务分钟提前量，非浏览器收到通知的提前量。暂停期间已发出的截止时钟仍在走，过快或长时间暂停可能使预警过期。
+- 风险分大于验证阈值为预警，至少两倍阈值标为高风险（展示分级，未经运营校准）。同一航班只显示最新及时评分，降级可解除预警，截止或出结果后移出。效果按模型版本和提前量分组，正类为到达延误至少 15 分钟。取消、备降、到达延误缺失及迟到评分排除。精确率为命中数除以可评估预警数，召回率为命中数除以实际延误数。无分母时显示空值。
+
+### 外部计划接入
+
+系统自带历史模拟生产者。实时源需另行对接，在同一主题发送 JSON。省略 run_id 使用 live，seq 为供应方分配的全局唯一正整数，同一航班的所有消息共用。event_time 使用带偏移的 UTC 时间，source_time 和 scheduled_time 均为机场当地时间，departure_utc 是实际计划起飞 UTC 截止时间。下例仅说明格式：
+
+```json
+{"event_type":"flight_plan","seq":101,"event_time":"2027-01-02T13:00:00Z","source_time":"2027-01-02T08:00:00","scheduled_time":"2027-01-02T10:00:00","departure_utc":"2027-01-02T15:00:00Z","lead":120,"flight":{"airline":"AA","fl_number":123,"origin":"JFK","dest":"LAX","distance":2475,"scheduled":12,"crs_elapsed_time":375},"weather_at":"2027-01-02T07:00:00","weather":{"wind":8,"precip":0}}
+```
+
+第二次更新使用 lead=30 和对应的时间、天气。距离为英里，时长为分钟，scheduled 为始发机场该计划小时内计划架数，风速为节，降水为毫米。无可用天气时传 null。flight_status 和 flight_result 需带 forecast=true、seq、event_time、flight，保留原 flight_status 航班键和字段，结果另含 arr_delay、cancelled、diverted。不要将旧版航班号直接用作 seq。消费失败时先检查日志及事件格式，恢复后使用原消费组重试。实际接入需保证消息格式、时钟和来源可信。
+
+### 验收记录
+
+2023-01-01 独立 Kafka 主题回放，1200 倍速，1,584 架航班、6,336 条事件，额外重复投递 64 条。两次共 3,168 条评分均早于起飞标记和到达结果。每个时点有 1,553 个可评估结果，其中实际延误 398 架。120 分钟命中 241/755 次有效预警，30 分钟命中 237/752。该日样本不能代表生产表现，尤其需关注误报。回放完成后用 scripts/verify_replay.py 核对评分、结果和统计窗口。
+
 ## 新版回放
 
 先加载 `source scripts/env.sh`，使用项目 .venv。启动方式见 [README](../README.md)。`scripts/start-streaming.sh` 在既有 MySQL 库检查并初始化 [回放表和视图](../sql/replay.sql)，不改旧表。以下命令每次先发 100 条，再从下一条续播。
@@ -90,60 +117,6 @@ avg_dep_delay > 30 分钟  或  delayed_ratio > 0.30
 
 在回放运行时，大屏数字和告警确实会随事件增长。
 
-### 2. 预测式“提前预警”：没有做到
+### 2. 航班级预测与机场统计分开
 
-当前告警是**基于已经发生的起飞延误**：
-
-- 事件里的 `dep_delay` 是起飞后的实际值；
-- 告警含义是“某机场最近一分钟已经出现较多延误”，属于**事后/准实时告警**；
-- 不是“某航班将在 2 小时后延误”的提前预警。
-
-当前 ML 模型是**批处理离线打分**：
-
-- `train_model.py` 对 2023 测试集生成 `ads_predictions`；
-- 没有把模型加载进 Streaming 或在线服务；
-- 因此预测页是历史评分结果，不会随实时事件变化。
-
-另外，当前 KPI 会从 `weather_latest` 关联天气快照，但**告警规则没有使用天气**，也没有接入预报天气/NAS 流控。
-
-## 四、历史回放示例
-
-以下为历史演示状态，实际运行请检查日志与消费位点。
-
-- Spark Streaming、HBase sink 进程都在运行；
-- 但 Kafka `flight-events` 的 offset 已停止增长，回放已结束；
-- 所以 MySQL 不再产生新的 KPI/告警，大屏数据时间停在 **2026-11-23 16:24**。
-
-要看到数字和告警继续变化，需要启动回放：
-
-```bash
-cd ~/projects/flights/flight-delay-platform
-source scripts/env.sh
-.venv/bin/python -I collector/flight_replay.py --reset --start-date 2019-01-01 --end-date 2019-01-10 --speedup 1440
-```
-
-## 五、当前实现的主要限制
-
-1. **告警是反应式的**：依赖已起飞航班的 `dep_delay`，不是预测。
-2. **告警写入约束**：既有表无唯一键，所有写入方都需沿用 KPI 行锁协议。
-3. **告警时间语义**：`alert_time` 是窗口起点，不是检测时刻；真正检测时间可看 `created_at`。
-4. **告警无跨窗口冷却机制**：同一机场可能连续多分钟重复告警。
-5. **天气未参与告警**：只有 KPI 关联了天气字段，规则未使用能见度/风速/降水。
-6. **预测未在线化**：ML 模型没有接入流式链路。
-
-## 六、要变成真正的“提前预警”，建议这样改
-
-1. **在线打分**：
-   - 用保存的 MLlib/CatBoost/LightGBM 模型，对“未来 2–6 小时计划起飞”的航班实时打分；
-   - 写入 `ads_predictions` 或 Kafka `delay-alerts`；
-   - 大屏新增“高风险航班预警”，显示预测分和提前量。
-2. **告警规则升级**：
-   - 当前延误 + 预报天气 + NAS/ground stop + 预测分联合判定；
-   - 加唯一键 `(airport, window_start, level)` 和冷却时间，避免重复。
-3. **时间语义修正**：
-   - `alert_time` 用检测时间，另存 `window_start`；
-   - 前端展示“检测于 … / 窗口 …”。
-4. **评估指标**：
-   - 用提前量（lead time）、Precision@K、Recall@K 衡量预警效果，而不是只看告警条数。
-
-当前版本可以准确描述为：**准实时监控 + 基于实际起飞延误的阈值告警**；还不能称为**预测式提前预警**。
+上述阈值告警表示已发生的机场起飞异常。航班级预警由独立消费者对计划事件评分。历史 `train_model.py` 产生的 ads_predictions 仍只用于离线对比。

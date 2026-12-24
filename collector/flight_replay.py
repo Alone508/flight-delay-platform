@@ -130,14 +130,16 @@ def history(df, path):
         log("缺少历史天气，天气字段将留空")
         return {}
     days = ds.field("fl_date")
-    table = ds.dataset(files, format="parquet").to_table(
-        columns=["origin", "fl_date", "dep_hour", "visib", "wind", "flight_category"],
-        filter=(days >= df.FL_DATE.min()) & (days <= df.FL_DATE.max()))
+    table = ds.dataset(files, format="parquet")
+    columns = [c for c in ["origin", "fl_date", "dep_hour", "visib", "wind", "precip", "flight_category"] if c in table.schema.names]
+    table = table.to_table(
+        columns=columns,
+        filter=(days >= (df.source_dt.min() - dt.timedelta(hours=3)).date().isoformat()) & (days <= df.FL_DATE.max()))
     result = {}
     for r in table.to_pylist():
         key = (r["origin"], r["fl_date"], r["dep_hour"])
         result[key] = {"visib": num(r["visib"], None), "wind": num(r["wind"], None),
-                       "flight_category": r["flight_category"]}
+                       "precip": num(r.get("precip"), None), "flight_category": r["flight_category"]}
     return result
 
 
@@ -148,10 +150,48 @@ def save(path, state):
     tmp.replace(path)
 
 
-def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=False):
+def timeline(df, predict):
+    items = []
+    for i, row in enumerate(df.itertuples()):
+        when = row.source_dt
+        items.append((when, 1, i, "flight_status", 0))
+        if predict:
+            for lead in (120, 30):
+                items.append((when - dt.timedelta(minutes=lead), 0, i, "flight_plan", lead))
+            # Use outcomes only to schedule the separate result, never to select plans.
+            elapsed = num(row.CRS_ELAPSED_TIME) + num(row.ARR_DELAY)
+            minutes = 0 if num(row.CANCELLED) else max(1, elapsed)
+            items.append((when + dt.timedelta(minutes=minutes), 2, i, "flight_result", 0))
+    return sorted(items)
+
+
+def forecast_event(row, when, kind, lead, weather, speedup):
+    now = dt.datetime.now(dt.timezone.utc)
+    if kind == "flight_plan":
+        obs = when.floor("h") - dt.timedelta(hours=1)
+        return dict(event_type=kind, event_id=row.event_id, source_time=when.isoformat(),
+                    event_time=iso_z(now), scheduled_time=row.source_dt.isoformat(),
+                    lead=lead, speedup=speedup, weather_at=obs.isoformat(),
+                    weather=weather.get((row.ORIGIN, obs.date().isoformat(), obs.hour)),
+                    flight=dict(airline=row.AIRLINE_CODE, fl_number=int(num(row.FL_NUMBER)),
+                                origin=row.ORIGIN, dest=row.DEST, distance=num(row.DISTANCE),
+                                scheduled=int(row.scheduled), crs_elapsed_time=num(row.CRS_ELAPSED_TIME)))
+    event = build_event(row, now)
+    event.update(event_type=kind, source_time=when.isoformat(), forecast=True)
+    if kind == "flight_status":
+        event["flight"].pop("arr_delay")
+    return event
+
+
+def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=False, predict=False):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     offset_path.parent.mkdir(parents=True, exist_ok=True)
     weather = weather or {}
+    if predict:
+        if df.source_dt.min().year < 2023:
+            raise ValueError("预测模式需使用 2023 年起的留出数据")
+        df = df.assign(scheduled=df.groupby(["ORIGIN", df.source_dt.dt.floor("h")])["event_id"].transform("size"))
+    items = timeline(df, predict)
     with out_path.open("a", encoding="utf-8") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = {} if reset else read_offset(offset_path)
@@ -166,38 +206,47 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
             raise SystemExit("偏移文件损坏，请检查后使用 --reset")
         digest = hashlib.sha256(pd.util.hash_pandas_object(df, index=False).values.tobytes()).hexdigest()
         signature = [str(df.source_dt.min()), str(df.source_dt.max()), len(df), str(out_path.resolve()), digest]
-        if state and state["range"] != signature:
+        if state and (state["range"] != signature or state.get("predict", False) != predict):
             raise SystemExit("回放范围变化，请使用 --reset")
         while True:
             if not state:
                 state = dict(run_id=uuid.uuid4().hex, range=signature, written=0, total=len(df),
                              started_at=iso_z(dt.datetime.now(dt.timezone.utc)), finished=False,
-                             weather_matches=0)
+                             weather_matches=0, predict=predict, cursor=0, plans=0, results=0)
             start = state["written"]
             stop = min(start + limit, len(df)) if limit else len(df)
             state.update(speedup=speedup, status="RUNNING", resumed_at=iso_z(dt.datetime.now(dt.timezone.utc)))
             save(offset_path, state)
             try:
-                anchor = df.iloc[start].source_dt
+                cursor = state.get("cursor", start)
+                anchor = items[cursor][0]
                 clock = time.monotonic()
-                for i in range(start, stop):
+                for position in range(cursor, len(items)):
+                    src, _, i, kind, lead = items[position]
                     row = df.iloc[i]
-                    src = row.source_dt
                     target = clock + (src - anchor).total_seconds() / speedup
                     while (wait := target - time.monotonic()) > 0:
                         time.sleep(min(wait, 5))
                         if wait > 5:
                             save(offset_path, state)
-                    event = build_event(row, dt.datetime.now(dt.timezone.utc))
-                    obs = weather.get((row.ORIGIN, row.FL_DATE, src.hour))
-                    event.update(run_id=state["run_id"], seq=i + 1, weather=obs)
+                    event = (forecast_event(row, src, kind, lead, weather, speedup) if predict
+                             else build_event(row, dt.datetime.now(dt.timezone.utc)))
+                    event.update(run_id=state["run_id"], seq=i + 1)
+                    if kind == "flight_status":
+                        event["weather"] = weather.get((row.ORIGIN, row.FL_DATE, src.hour))
                     fh.write(json.dumps(event, allow_nan=False) + "\n")
                     fh.flush()
-                    state.update(written=i + 1, last_source_time=event["source_time"],
+                    state.update(cursor=position + 1, last_source_time=event["source_time"],
                                  last_event_id=event["event_id"], last_sent_at=event["event_time"],
-                                 weather_matches=state["weather_matches"] + int(obs is not None),
-                                 finished=i + 1 == len(df))
+                                 finished=position + 1 == len(items))
+                    if kind == "flight_status":
+                        state["written"] += 1
+                        state["weather_matches"] += int(event["weather"] is not None)
+                    else:
+                        state["plans" if kind == "flight_plan" else "results"] += 1
                     save(offset_path, state)
+                    if state["written"] == stop and stop < len(df):
+                        break
             except (KeyboardInterrupt, Exception) as exc:
                 state["status"] = "PAUSED" if isinstance(exc, KeyboardInterrupt) else "FAILED"
                 save(offset_path, state)
@@ -219,6 +268,7 @@ def main() -> int:
     ap.add_argument("--speedup", type=float, default=1440.0,
                     help="历史秒 / 现实秒；1440 = 1 历史日/现实分钟")
     ap.add_argument("--limit", type=int, default=None, help="本轮最多写入条数")
+    ap.add_argument("--predict", action="store_true", help="2023 年起启用计划、两次预测与到达结果")
     ap.add_argument("--loop", action="store_true")
     ap.add_argument("--reset", action="store_true")
     ap.add_argument("--output", default=DEFAULT_OUT)
@@ -230,7 +280,7 @@ def main() -> int:
         ap.error("倍速和条数必须为正数")
     df = load_rows(Path(args.csv), args.start_date, args.end_date)
     replay(df, Path(args.output), Path(args.offset_file), args.speedup, args.limit, args.loop,
-           history(df, args.weather_dir), args.reset)
+           history(df, args.weather_dir), args.reset, args.predict)
     return 0
 
 

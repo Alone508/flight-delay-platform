@@ -11,6 +11,7 @@ AWC / Open-Meteo ─► weather_collector.py ─► data/logs/weather_events.log
                                                                                   └─► HDFS /flight/ods/weather
 CSV ─► Spark clean_dwd.py ─► DWD Parquet ─► ads_stats.py ─► MySQL ADS / HDFS DWS
 DWD + 历史天气 ─► train_model.py ─► MLlib 模型 / ads_predictions / ads_model_metrics
+Kafka ─► preflight.py（航班计划和结果）─► MySQL 评分、提前预警和效果评估
 Kafka ─► realtime_kpi.py（回放）─► replay_event / replay_kpi / replay_alert + HBase + HDFS DWS
 Kafka ─► realtime_kpi.py（无批次）─► ads_realtime_kpi + ads_alerts + HDFS DWS + HBase airport_realtime
 Kafka ─► hbase_sink.py ─► HBase flight_detail
@@ -59,6 +60,17 @@ scripts/stop-all.sh
 
 新一轮演示用 `scripts/demo.sh` 或上述 --reset 命令，只重置回放进度，不清空 Taildir 日志。中断后去掉 --reset 续播。大屏通过 [回放快照](http://localhost:8080/api/realtime/snapshot) 区分发送、入库和数据过期。详见 [回放与告警](docs/PRED.md)。
 
+## 起飞前预警
+
+`scripts/demo.sh` 启动服务并回放 2023-01-01 的计划与结果（120 倍速）。服务已启动时可直接执行：
+
+```bash
+source scripts/env.sh
+.venv/bin/python -I collector/flight_replay.py --predict --reset --start-date 2023-01-01 --end-date 2023-01-01 --speedup 120
+```
+
+查看 [实时大屏](http://localhost:5173/dashboard) 与 [预测效果](http://localhost:5173/prediction)。模型在起飞前 120 和 30 分钟分别评分，结果到达后自动核对。普通回放仍可使用前文 2019 年示例。项目没有内置第三方实时航班源，外部计划接入与评估口径见 [预测文档](docs/PRED.md)。
+
 ## 离线批处理
 
 ```bash
@@ -88,6 +100,7 @@ docs/         实施计划、环境说明
 ## 验收
 
 ```bash
+.venv/bin/python scripts/test_preflight.py  # 先启动流服务初始化表
 .venv/bin/python scripts/test_replay.py
 .venv/bin/python scripts/verify_replay.py  # 新版回放暂停或完成，等待入库后执行
 .venv/bin/python scripts/test_correctness.py  # 本地 Spark 和 MySQL 临时表回归
