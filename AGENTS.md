@@ -1,0 +1,43 @@
+# 航班延误监测与预测平台
+
+## 协作约定
+
+- 适用于整个仓库。先看 `git status --short` 和目标模块，保留用户已有改动。沿用现有分层、命名和脚本，仅改需求涉及的内容，避免顺手重构、格式化全库或升级依赖。
+- 入口见 `README.md`。环境看 `docs/ENVIRONMENT.md`，监控语义看 `docs/PRED.md`，模型看 `docs/MODEL.md` 和 `docs/训练报告.md`。实施计划是设计背景，`docs/RESULTS.md` 是历史验收记录。实际行为以当前代码、DDL 和运行结果为准。
+- 变更架构、数据契约、业务口径或启动验证方式时同步更新本文件及相关文档。不要记录密钥、临时 PID 或本次运行的统计值。
+
+## 数据流与业务口径
+
+### 回放、采集和实时监测
+
+1. `collector/flight_replay.py` 将历史 CSV 转成逐行 JSON，写入 `data/logs/flight_events.log`。保留原计划时间 source_time，按回放速率映射到 event_time。当前航班数据来自历史模拟。
+2. `collector/weather_collector.py` 写 weather_events.log 并单独更新 MySQL weather_latest。两个 `flume/*-agent.conf` 用 Taildir 读日志，各自通过两个独立 channel 广播到 Kafka（flight-events、weather-events）和 HDFS（/flight/ods/events、/flight/ods/weather）。合并 channel 会导致两个 sink 竞争消费。
+3. `spark/streaming/realtime_kpi.py` 消费 flight-events 的 flight_status。按 event_time 一分钟窗口和始发机场聚合，水印 5 分钟，默认每 10 秒触发。起飞延误 dep_delay ≥ 15 分钟计入延误，有效样本 eligible 仅含未取消且起飞延误有值的航班。departures 为有效数加取消数，准点率和告警比例用 eligible 作分母，空窗口由 API 返回空值。每批查 weather_latest 补充天气，天气缺失时仍可产出 KPI。
+4. 平均起飞延误 > 30 分钟或延误占比 > 30% 触发 WARN，超过 60 分钟或 50% 升为 CRITICAL。在同一 MySQL 事务中先 upsert ads_realtime_kpi 锁定机场分钟行，再更新该窗口唯一的当前告警，恢复后标记 RECOVERED。API 仅展示最新分钟仍越界的机场。Spark 还将完整窗口快照写 HBase airport_realtime（m），HDFS /flight/dws/realtime_kpi 仍为追加快照，不能直接累加。
+5. `spark/streaming/hbase_sink.py` 是独立 Python 消费者，经 HappyBase/Thrift 9090 只写 flight_detail（info）。每次 poll 成功写入后按分区提交下一位点。重试耗尽退出，修复后沿用原组重启；无已提交位点时从 earliest 读取。其 Kafka 消费组进度与 Spark 的 HDFS /flight/checkpoint/realtime 分开维护。排障时保留 checkpoint、消费位点和 Flume 读取位置。
+
+### 离线分析和预测
+
+- `collector/bootstrap_ods.py` 上传原始 CSV 至 /flight/ods/raw/flights 并初始化维度数据。原文件位置见 `data/README.md`。批处理读取原始 CSV，与 Flume 归档的回放事件分开。
+- `spark/batch/clean_dwd.py` 校验日期、机场、计划时间等，按日期、航司、航班号、始发地和计划起飞时间去重，写 /flight/dwd/flight 下按 dt 分区的 Parquet。
+- `ads_stats.py` 基于未取消且抵达延误有值的航班，按 arr_delay ≥ 15 分钟判定延误，产出航司和机场月榜、五类原因、航线统计和热力图，写 MySQL ADS 和 HDFS DWS。
+- `train_model.py` 还要求距离非空。历史小时天气由 `collector/weather_history.py` 准备。使用计划、拥堵、历史统计和天气等特征，v2 的小时量按日期、机场、计划起飞小时计算，含取消计划。目标编码只使用至少早三天的训练标签，天气取前一当地日同小时。禁止引入本航班实际延误和原因字段。2019–2021 训练、2022 验证、2023 测试。LR/RF/GBT 按验证 AUC 选模，验证延误正类 F1 调阈值。树模型用 setThresholds([1-t, t])，LR 用 setThreshold(t)。f1 保持加权口径，positive_f1 为延误正类。历史模型与 v2 必须分开解释。
+- 最佳模型和测试集预测按版本写 /flight/ml/model 和 /flight/dws/predictions。MySQL ads_model_metrics 保存指标，ads_predictions 默认保存风险最高的 5000 条。预测页展示离线结果，实时告警由上述阈值独立产生。
+
+## 接口与页面
+
+- `api/src/main/java/com/flight/api/` 使用 Spring Boot 2.7.18。controller 接收参数，QueryService 用 JdbcTemplate 参数化查询 MySQL flight_delay。沿用 ApiResponse 的 code、message、data 和全局异常处理。Vue 3 + Vue Router + ECharts 页面在 `web/src/views/`，统一经 `web/src/api.js` 的 Axios 调用，Vite 代理 /api，code 为 0 时解包 data。
+- Dashboard 每 10 秒刷新，KPI 取全表最大 stat_time，趋势从该时间向前回看，停止回放后仍可显示旧数据。Analysis 的机场和航司榜取最新月份。Prediction 读预测和指标。
+- Flights 先查 `ads_flight_list.py` 生成的 MySQL 分页索引（默认 2019-01-01 至 01-10，延误筛选用 arr_delay），再按 rowkey 请求 HBaseService。HBase REST 8085 读取整行并解码 Base64 Cell，避免使用 info:*。
+- 明细键为 `fl_date|origin|fl_number|crs_dep_time`，时间保留四位，前端 URL 编码。键中没有航司，区别于 DWD 去重键。修改时联查索引、实时 sink、`collector/backfill_hbase_detail.py`、明细接口和验收样例。扩展列表日期需核实 HBase 覆盖范围。
+- 字段变更从生产端跟到消费端，检查事件 schema、`sql/mysql_schema.sql`、`sql/hbase_create.hbase`、写入作业、服务查询和页面字段。已有表需单独考虑迁移。
+
+## 本地运行与验证
+
+- 在仓库根执行 `source scripts/env.sh`。脚本依赖本机绝对路径、JDK 8、Python 3.11 的 .venv、Hadoop 3.3.6、HBase 2.5.8、Kafka 3.6.1、Flume 1.11、Spark 3.5.1 和 MySQL 8。保留 Sqoop 1.4.7 的 JDK 兼容性。本地凭据由 scripts/env.local.sh 提供，禁止提交或输出。访问 localhost 时绕过代理。
+- 启动顺序为 `scripts/start-all.sh --with-streaming` 再 `scripts/start-app.sh`。前者含基础设施、Flume、Thrift 和两个消费者，默认关闭 YARN。HBase ZK 2181 与 Kafka ZK 2182 分开。后者启动 REST、API 8080 和 Vite 5173。启动服务不会自动回放、采天气或训练。
+- 先看 `data/logs/*.out` 和端口，再运行 `scripts/verify_stack.sh`、`scripts/verify_api.sh`。接口检查还依赖预置明细。验证实时写入时按 README 小范围回放，比较前后最新窗口与明细，不能仅看接口成功码。
+- 改动统计或模型时，加载环境后执行 `.venv/bin/python scripts/test_correctness.py`，依赖本地 Spark 和可建临时表的 MySQL。只使用临时表与隔离文件，Kafka/HBase 写入用测试替身。
+- 后端改动在 api 下执行 `mvn test` 和 `mvn package`。启动脚本仅在 JAR 缺失时构建，已有进程需重启才能加载新包。前端在 web 下执行 `npm run build`，需要浏览器验收时用 Node 20 在根目录执行 `node web/scripts/screenshot.mjs`。
+- `scripts/run-batch.sh` 顺序运行清洗、统计、列表和训练，--skip-dwd 仅跳过清洗。批作业会覆盖已有输出，日常启动或轻量检查无需执行。单机内存有限，避免重训练与 YARN、流作业争用资源。
+- 按需依次执行 `scripts/stop-app.sh`、`scripts/stop-streaming.sh`、`scripts/stop-all.sh`。不要为无关任务中断已有服务。

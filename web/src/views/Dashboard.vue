@@ -14,11 +14,11 @@
 
     <div class="grid cards" style="margin-bottom: 16px">
       <div class="card">
-        <h3>当前准点率</h3>
+        <h3>起飞准点率</h3>
         <div class="metric">{{ totals.onTimePct }}<span class="unit">%</span></div>
       </div>
       <div class="card">
-        <h3>出发航班</h3>
+        <h3>有效起飞样本</h3>
         <div class="metric">{{ totals.departures }}</div>
       </div>
       <div class="card">
@@ -27,7 +27,7 @@
       </div>
       <div class="card">
         <h3>平均延误</h3>
-        <div class="metric">{{ totals.avgDelay.toFixed(1) }}<span class="unit">分钟</span></div>
+        <div class="metric">{{ totals.avgDelay == null ? '—' : totals.avgDelay.toFixed(1) }}<span class="unit">分钟</span></div>
       </div>
       <div class="card">
         <h3>取消</h3>
@@ -47,7 +47,7 @@
     </div>
 
     <div class="card">
-      <h3>实时告警</h3>
+      <h3>实时告警（最新分钟）</h3>
       <div v-if="!alerts.length" class="empty">暂无告警</div>
       <table v-else class="table">
         <thead><tr><th>时间</th><th>机场</th><th>级别</th><th>原因</th><th>平均延误</th><th>延误比例</th></tr></thead>
@@ -84,12 +84,12 @@ let timer = null
 
 const totals = computed(() => {
   const d = kpi.value || []
-  const departures = d.reduce((s, x) => s + Number(x.departures || 0), 0)
+  const departures = d.reduce((s, x) => s + Number(x.eligible ?? (x.departures - x.cancelled)), 0)
   const delayed = d.reduce((s, x) => s + Number(x.delayed_flights || 0), 0)
   const cancelled = d.reduce((s, x) => s + Number(x.cancelled || 0), 0)
-  const weighted = d.reduce((s, x) => s + Number(x.avg_dep_delay || 0) * Number(x.departures || 0), 0)
-  const avgDelay = departures ? weighted / departures : 0
-  const onTimePct = departures ? ((1 - delayed / departures) * 100).toFixed(1) : '0.0'
+  const weighted = d.reduce((s, x) => s + Number(x.avg_dep_delay || 0) * Number(x.eligible ?? (x.departures - x.cancelled)), 0)
+  const avgDelay = departures ? weighted / departures : null
+  const onTimePct = departures ? ((1 - delayed / departures) * 100).toFixed(1) : '—'
   return { departures, delayed, cancelled, avgDelay, onTimePct }
 })
 
@@ -115,7 +115,7 @@ function renderTrend() {
       { type: 'value', name: '准点率', min: 0, max: 1, ...baseAxis() }
     ],
     series: [
-      { name: '航班量', type: 'bar', data: trend.value.map((r) => r.departures), itemStyle: { color: 'rgba(79,156,255,.65)' }, barMaxWidth: 14 },
+      { name: '有效起飞样本', type: 'bar', data: trend.value.map((r) => r.eligible ?? (r.departures - r.cancelled)), itemStyle: { color: 'rgba(79,156,255,.65)' }, barMaxWidth: 14 },
       { name: '延误数', type: 'bar', data: trend.value.map((r) => r.delayed_flights), itemStyle: { color: 'rgba(255,184,77,.75)' }, barMaxWidth: 14 },
       { name: '准点率', type: 'line', yAxisIndex: 1, smooth: true, symbol: 'none', data: trend.value.map((r) => r.ontime_rate), lineStyle: { color: '#35e0d0', width: 2 } }
     ]
@@ -125,10 +125,10 @@ function renderTrend() {
 function renderMap() {
   if (!mapChart) return
   const pts = kpi.value
-    .filter((r) => r.latitude !== null && r.longitude !== null)
+    .filter((r) => r.latitude !== null && r.longitude !== null && r.departures > r.cancelled)
     .map((r) => ({
       name: r.airport,
-      value: [Number(r.longitude), Number(r.latitude), Number(r.departures || 1), Number(r.ontime_rate || 0)]
+      value: [Number(r.longitude), Number(r.latitude), Number(r.eligible ?? (r.departures - r.cancelled)), Number(r.ontime_rate || 0)]
     }))
   mapChart.setOption({
     backgroundColor: 'transparent',

@@ -7,7 +7,7 @@
 
 切分：2019-2021 训练，2022 验证，2023 测试（时间切分，避免随机泄漏）。
 标签：arr_delay >= 15（仅未取消且到达延误非空）。
-所有特征均为起飞前可得；DELAY_DUE_* / DEP_DELAY / ARR_DELAY 等事后字段不进入特征。
+按计划起飞小时构造滞后特征；DELAY_DUE_* / DEP_DELAY / ARR_DELAY 等事后字段不进入特征。
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import os
 import mysql.connector
 from pyspark import StorageLevel
 from pyspark.ml import Pipeline, PipelineModel
-from pyspark.ml.classification import GBTClassifier, LogisticRegression, RandomForestClassifier
+from pyspark.ml.classification import GBTClassifier, LogisticRegression, LogisticRegressionModel, RandomForestClassifier
 from pyspark.ml.evaluation import BinaryClassificationEvaluator, MulticlassClassificationEvaluator
 from pyspark.ml.feature import (
     OneHotEncoder,
@@ -47,7 +47,7 @@ NUM_COLS = [
     "origin_hour_traffic", "dest_hour_traffic",
     "airline_rate", "origin_rate", "dest_rate", "route_rate", "airline_origin_rate",
     "airline_month_rate", "origin_month_rate", "airline_route_rate", "origin_dow_hour_rate",
-    "origin_prev_day_rate", "airline_prev_day_rate", "origin_prev_dep_delay",
+    "origin_lag3_day_rate", "airline_lag3_day_rate", "origin_prev_dep_delay",
     "weather_visib", "weather_wind", "weather_precip", "weather_cat",
     "dest_visib", "dest_wind", "dest_precip", "dest_cat",
 ]
@@ -70,43 +70,45 @@ def mysql_conn():
     )
 
 
-def smoothed_rate(df: DataFrame, keys: list[str], name: str, global_rate: float, alpha: float = 20.0) -> DataFrame:
-    agg = df.groupBy(*keys).agg(F.sum("label").alias("_s"), F.count("*").alias("_n"))
-    return agg.withColumn(
-        name,
-        (F.col("_s") + F.lit(alpha * global_rate)) / (F.col("_n") + F.lit(alpha)),
-    ).select(*keys, name)
+RATE_KEYS = {
+    "airline_rate": ["airline_code"],
+    "origin_rate": ["origin"],
+    "dest_rate": ["dest"],
+    "route_rate": ["origin", "dest"],
+    "airline_origin_rate": ["airline_code", "origin"],
+    "airline_month_rate": ["airline_code", "month_s"],
+    "origin_month_rate": ["origin", "month_s"],
+    "airline_route_rate": ["airline_code", "origin", "dest"],
+    "origin_dow_hour_rate": ["origin", "day_of_week", "dep_hour"],
+}
 
 
-def build_rates(train: DataFrame, global_rate: float) -> dict:
-    return {
-        "airline_rate": smoothed_rate(train, ["airline_code"], "airline_rate", global_rate),
-        "origin_rate": smoothed_rate(train, ["origin"], "origin_rate", global_rate),
-        "dest_rate": smoothed_rate(train, ["dest"], "dest_rate", global_rate),
-        "route_rate": smoothed_rate(train, ["origin", "dest"], "route_rate", global_rate),
-        "airline_origin_rate": smoothed_rate(train, ["airline_code", "origin"], "airline_origin_rate", global_rate),
-        "airline_month_rate": smoothed_rate(train, ["airline_code", "month_s"], "airline_month_rate", global_rate),
-        "origin_month_rate": smoothed_rate(train, ["origin", "month_s"], "origin_month_rate", global_rate),
-        "airline_route_rate": smoothed_rate(train, ["airline_code", "origin", "dest"], "airline_route_rate", global_rate, alpha=30.0),
-        "origin_dow_hour_rate": smoothed_rate(train, ["origin", "day_of_week", "dep_hour"], "origin_dow_hour_rate", global_rate, alpha=50.0),
-    }
+def add_rates(df: DataFrame) -> DataFrame:
+    # Freeze at the train boundary. Use a constant cold start, never the full sample mean.
+    day = F.datediff("fl_date", F.lit("1970-01-01"))
+    history = F.when(F.col("fl_date") < "2022-01-01", F.col("label"))
+    for name, keys in RATE_KEYS.items():
+        w = Window.partitionBy(*keys).orderBy(day).rangeBetween(Window.unboundedPreceding, -3)
+        alpha = {"airline_route_rate": 30.0, "origin_dow_hour_rate": 50.0}.get(name, 20.0)
+        df = df.withColumn(name, (F.coalesce(F.sum(history).over(w), F.lit(0.0)) + alpha * 0.18)
+                           / (F.count(history).over(w) + alpha))
+    return df
 
 
-def apply_rates(df: DataFrame, rates: dict, global_rate: float) -> DataFrame:
-    out = df
-    out = out.join(rates["airline_rate"], "airline_code", "left")
-    out = out.join(rates["origin_rate"], "origin", "left")
-    out = out.join(rates["dest_rate"], "dest", "left")
-    out = out.join(rates["route_rate"], ["origin", "dest"], "left")
-    out = out.join(rates["airline_origin_rate"], ["airline_code", "origin"], "left")
-    out = out.join(rates["airline_month_rate"], ["airline_code", "month_s"], "left")
-    out = out.join(rates["origin_month_rate"], ["origin", "month_s"], "left")
-    out = out.join(rates["airline_route_rate"], ["airline_code", "origin", "dest"], "left")
-    out = out.join(rates["origin_dow_hour_rate"], ["origin", "day_of_week", "dep_hour"], "left")
-    for c in ("airline_rate", "origin_rate", "dest_rate", "route_rate", "airline_origin_rate",
-              "airline_month_rate", "origin_month_rate", "airline_route_rate", "origin_dow_hour_rate"):
-        out = out.withColumn(c, F.coalesce(F.col(c), F.lit(global_rate)))
-    return out
+def add_traffic(schedule: DataFrame) -> DataFrame:
+    # Count scheduled services before filtering on outcomes, including cancellations.
+    for airport in ("origin", "dest"):
+        w = Window.partitionBy("fl_date", airport, "dep_hour")
+        schedule = schedule.withColumn(f"{airport}_hour_traffic", F.count("*").over(w))
+    return schedule
+
+
+def set_threshold(model, threshold: float):
+    if isinstance(model, LogisticRegressionModel):
+        model.setThreshold(threshold)
+    else:
+        # Spark chooses argmax(probability[i] / thresholds[i]).
+        model.setThresholds([1.0 - threshold, threshold])
 
 
 def build_prep_stages() -> list:
@@ -180,7 +182,8 @@ def evaluate(pred: DataFrame) -> dict:
     ).evaluate(pred)
     cm = {f"{int(r['label'])}->{int(r['prediction'])}": int(r["count"])
           for r in pred.groupBy("label", "prediction").count().collect()}
-    return {"auc": auc, "accuracy": acc, "f1": f1, "precision": prec, "recall": rec, "cm": cm}
+    positive_f1 = 2 * prec * rec / (prec + rec) if prec + rec else 0.0
+    return {"positive_f1": positive_f1, "auc": auc, "accuracy": acc, "f1": f1, "precision": prec, "recall": rec, "cm": cm}
 
 
 def tune_threshold(model: PipelineModel, val_df: DataFrame, sample_fraction: float = 0.2) -> float:
@@ -196,7 +199,7 @@ def tune_threshold(model: PipelineModel, val_df: DataFrame, sample_fraction: flo
         for r in rows:
             p = float(r["p"])
             y = float(r["label"])
-            if p >= t:
+            if p > t:
                 if y == 1.0:
                     tp += 1
                 else:
@@ -241,7 +244,7 @@ def write_metrics(model_name: str, version: str, val: dict, test: dict,
     cur.close()
     conn.close()
     print(f"metrics {model_name}: val_auc={val['auc']:.4f} test_auc={test['auc']:.4f} "
-          f"threshold={threshold:.2f} f1={test['f1']:.4f} precision={test['precision']:.3f} recall={test['recall']:.3f}")
+          f"threshold={threshold:.2f} weighted_f1={test['f1']:.4f} positive_f1={test['positive_f1']:.4f} precision={test['precision']:.3f} recall={test['recall']:.3f}")
 
 
 def main() -> None:
@@ -254,8 +257,12 @@ def main() -> None:
 
     spark = SparkSession.builder.appName("train_model").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
+    schedule = spark.read.parquet(DWD).select(
+        "fl_date", "airline_code", "fl_number", "origin", "dest", "crs_dep_time", "dep_hour",
+        "month", "day_of_week", "distance", "crs_elapsed_time", "cancelled", "dep_delay", "arr_delay",
+    )
     base = (
-        spark.read.parquet(DWD)
+        add_traffic(schedule)
         .filter((F.col("cancelled") == 0) & F.col("arr_delay").isNotNull())
         .filter(F.col("distance").isNotNull())
         .withColumn("label", (F.col("arr_delay") >= 15).cast("double"))
@@ -264,15 +271,11 @@ def main() -> None:
         .withColumn("is_weekend", F.when(F.col("day_of_week") >= 6, 1).otherwise(0))
         .withColumn("is_holiday", F.when(F.col("fl_date").cast("string").isin(*US_HOLIDAYS), 1).otherwise(0))
     )
-    traffic_o = base.groupBy("origin", "dep_hour").agg(F.count("*").alias("origin_hour_traffic"))
-    traffic_d = base.groupBy("dest", "dep_hour").agg(F.count("*").alias("dest_hour_traffic"))
-    base = base.join(traffic_o, ["origin", "dep_hour"], "left")
-    base = base.join(traffic_d, ["dest", "dep_hour"], "left")
-
     try:
         weather = (
             spark.read.parquet(WEATHER_PATH)
-            .withColumn("fl_date", F.to_date("fl_date"))
+            # Prior local day avoids same-hour observations and cross-zone lookahead.
+            .withColumn("fl_date", F.date_add(F.to_date("fl_date"), 1))
             .withColumn(
                 "weather_cat",
                 F.when(F.col("flight_category") == "VFR", 3)
@@ -311,44 +314,30 @@ def main() -> None:
     base = base.withColumn("weather_cat", F.coalesce(F.col("weather_cat"), F.lit(-1)))
     base = base.withColumn("dest_cat", F.coalesce(F.col("dest_cat"), F.lit(-1)))
 
-    # 前一日延误率（只用前一天已完成的航班标签，预测时已知）
-    def add_prev_day_rate(df: DataFrame, keys: list[str], name: str) -> DataFrame:
-        daily = df.groupBy(*keys, "fl_date").agg(F.avg("label").alias(name))
-        daily = daily.withColumn("fl_date", F.date_add("fl_date", 1))
-        return df.join(daily, keys + ["fl_date"], "left")
-
-    base = add_prev_day_rate(base, ["origin"], "origin_prev_day_rate")
-    base = add_prev_day_rate(base, ["airline_code"], "airline_prev_day_rate")
-    for c in ("origin_prev_day_rate", "airline_prev_day_rate"):
-        base = base.withColumn(c, F.coalesce(F.col(c), F.lit(0.18)))
+    # 滞后三天，给跨夜、跨时区及长延误航班留出抵达时间
+    day = F.datediff("fl_date", F.lit("1970-01-01"))
+    for key, name in (("origin", "origin_lag3_day_rate"), ("airline_code", "airline_lag3_day_rate")):
+        lag = Window.partitionBy(key).orderBy(day).rangeBetween(-3, -3)
+        base = base.withColumn(name, F.coalesce(F.avg("label").over(lag), F.lit(0.18)))
 
     # 同机场前 2-4 小时的平均起飞延误（前序航班已完成，避免同时刻信息泄漏）
-    hourly = base.groupBy("origin", "fl_date", "dep_hour").agg(F.avg("dep_delay").alias("_hour_dep"))
+    # Only use departures observed before the next-but-one hour starts.
+    minute = F.substring("crs_dep_time", 3, 2).cast("int")
+    hourly = (schedule.filter((F.col("cancelled") == 0) & (minute + F.col("dep_delay") < 120))
+              .groupBy("origin", "fl_date", "dep_hour").agg(F.avg("dep_delay").alias("_hour_dep")))
+    hours = schedule.select("origin", "fl_date", "dep_hour").distinct()
     w = Window.partitionBy("origin", "fl_date").orderBy("dep_hour").rangeBetween(-4, -2)
-    hourly = hourly.withColumn("origin_prev_dep_delay", F.avg("_hour_dep").over(w))
-    base = base.join(
-        hourly.select("origin", "fl_date", "dep_hour", "origin_prev_dep_delay"),
-        ["origin", "fl_date", "dep_hour"], "left",
-    )
-    base = base.withColumn("origin_prev_dep_delay", F.coalesce(F.col("origin_prev_dep_delay"), F.lit(0.0)))
-
+    hourly = (hours.join(hourly, ["origin", "fl_date", "dep_hour"], "left")
+              .withColumn("origin_prev_dep_delay", F.avg("_hour_dep").over(w)).drop("_hour_dep"))
+    base = base.join(hourly, ["origin", "fl_date", "dep_hour"], "left")
+    base = base.fillna({"origin_prev_dep_delay": 0.0})
+    base = add_rates(base.drop("cancelled", "arr_delay", "dep_delay", "month"))
     base = base.persist(StorageLevel.MEMORY_AND_DISK)
     base.count()
-    train_raw = base.filter(F.col("fl_date") < F.lit("2022-01-01"))
-    val_raw = base.filter((F.col("fl_date") >= F.lit("2022-01-01")) & (F.col("fl_date") < F.lit("2023-01-01")))
-    test_raw = base.filter(F.col("fl_date") >= F.lit("2023-01-01"))
-
-    global_rate = train_raw.agg(F.avg("label")).first()[0] or 0.0
-    rates = {k: v.cache() for k, v in build_rates(train_raw, global_rate).items()}
-    for v in rates.values():
-        v.count()
-    train = apply_rates(train_raw, rates, global_rate).cache()
-    val = apply_rates(val_raw, rates, global_rate).cache()
-    test = apply_rates(test_raw, rates, global_rate).cache()
+    train = base.filter(F.col("fl_date") < "2022-01-01")
+    val = base.filter((F.col("fl_date") >= "2022-01-01") & (F.col("fl_date") < "2023-01-01"))
+    test = base.filter(F.col("fl_date") >= "2023-01-01")
     print(f"rows train={train.count()} val={val.count()} test={test.count()}")
-    base.unpersist()
-    for v in rates.values():
-        v.unpersist()
 
     tree_train = train.sample(False, args.tree_sample, seed=42).cache() if args.tree_sample < 1 else train
     print(f"tree_train={tree_train.count()} (sample={args.tree_sample})")
@@ -379,13 +368,12 @@ def main() -> None:
         model = pipelines[name].fit(data)
         threshold = tune_threshold(model, val)
         final = model.stages[-1]
-        if hasattr(final, "setThreshold"):
-            final.setThreshold(threshold)
+        set_threshold(final, threshold)
         val_pred = model.transform(val).cache()
         test_pred = model.transform(test).cache()
         val_metrics = evaluate(val_pred)
         test_metrics = evaluate(test_pred)
-        version = f"{name}-{ts}"
+        version = f"{name}-v2-{ts}"
         importance = top_importance(model)
         write_metrics(name, version, val_metrics, test_metrics, importance, threshold)
         results[name] = {
@@ -428,6 +416,7 @@ def main() -> None:
     )
     print(f"predictions written: top={args.top_predictions} model={best['version']}")
     print("feature importance top:", json.dumps(best["importance"], ensure_ascii=False))
+    base.unpersist()
     spark.stop()
 
 

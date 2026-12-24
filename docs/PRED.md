@@ -13,19 +13,16 @@ flight_replay.py
   → Vue Dashboard 趋势图
 ```
 
-关键处理在 [spark/streaming/realtime_kpi.py](spark/streaming/realtime_kpi.py)：
+关键处理在 [spark/streaming/realtime_kpi.py](../spark/streaming/realtime_kpi.py)：
 
 - Kafka 读取 `flight-events`，解析 JSON；
 - `withWatermark("event_time", "5 minutes")`；
 - **1 分钟滚动窗口**，按 `origin` 聚合：
-  - `departures = count(*)`
-  - `delayed_flights = sum(dep_delay >= 15)`
-  - `cancelled = sum(cancelled)`
-  - `avg_dep_delay = avg(dep_delay)`
-  - `ontime_rate = 1 - delayed/departures`
-- `foreachBatch` 写入 MySQL `ads_realtime_kpi`，同时写 HDFS `/flight/dws/realtime_kpi`。
+  - 有效起飞样本为未取消且 dep_delay 有值的航班。delayed_flights 仅统计有效样本中延误至少 15 分钟的航班。
+  - departures 包含有效样本和取消航班，eligible = departures − cancelled。准点率为 1 − delayed_flights / eligible。平均延误按有效数加权。无样本时 MySQL 非空数值列用 0 占位，API 返回 null。
+- Spark 将同一完整窗口更新到 MySQL 和 HBase airport_realtime，迟到事件可修正结果。HDFS 追加每次更新的快照，不能将所有快照直接求和。旧数据未回填，历史缺失值无法仅靠汇总表还原。
 
-趋势接口在 [api/src/main/java/com/flight/api/service/QueryService.java](api/src/main/java/com/flight/api/service/QueryService.java)：
+趋势接口在 [api/src/main/java/com/flight/api/service/QueryService.java](../api/src/main/java/com/flight/api/service/QueryService.java)：
 
 ```sql
 SELECT stat_time, SUM(departures), SUM(delayed_flights), ...
@@ -46,24 +43,18 @@ ORDER BY stat_time
 
 ## 二、实时告警的数据来源
 
-告警和 KPI 在**同一个流式批处理**里产生，规则在 [realtime_kpi.py](spark/streaming/realtime_kpi.py)：
+告警和 KPI 在**同一个流式批处理**里产生，规则在 [realtime_kpi.py](../spark/streaming/realtime_kpi.py)：
 
 ```text
 avg_dep_delay > 30 分钟  或  delayed_ratio > 0.30
 ```
 
-- `delayed_ratio = delayed_flights / departures`
+- `delayed_ratio = delayed_flights / eligible`
 - 级别：
   - `CRITICAL`：`avg_dep_delay > 60` 或 `delayed_ratio > 0.5`
   - 其他满足条件的为 `WARN`
-- 每个批次按平均延误排序，最多写 20 条到 MySQL `ads_alerts`
-- 前端 `/api/alerts` 从 `ads_alerts` 按 `alert_time` 倒序读取
-
-当前告警表：
-
-- **876 行**告警，时间范围同为 14:21 ~ 16:24
-- `CRITICAL` 410 条，`WARN` 466 条
-- 最新告警时间 16:24
+- 先写 KPI 获取机场分钟行锁，同事务更新对应告警。首次越界插入，持续越界更新，恢复写 RECOVERED。相同窗口再次越界复用原记录。查询条数限制只作用于展示。
+- /api/alerts 按最新 KPI 分钟取仍满足规则的机场，结合 KPI 重新计算级别和原因，按机场合并历史重复记录。跨分钟各自保留历史，旧告警不删除。
 
 ## 三、是否做到了“实时预警”？
 
@@ -75,7 +66,7 @@ avg_dep_delay > 30 分钟  或  delayed_ratio > 0.30
 - 微批触发间隔 **10 秒**，窗口 **1 分钟**；
 - 窗口数据正常会在下一个微批写入 MySQL，端到端大约 **10–20 秒**；
 - 5 分钟 watermark 允许迟到事件继续修正窗口结果；
-- HBase sink 也是独立消费 Kafka，实时写 `flight_detail` / `airport_realtime`。
+- HBase sink 也是独立消费 Kafka，只写 `flight_detail`，成功后手动提交各分区位点。三次写入失败即退出，保留未提交批次供重启重试。
 
 在回放运行时，大屏数字和告警确实会随事件增长。
 
@@ -95,9 +86,9 @@ avg_dep_delay > 30 分钟  或  delayed_ratio > 0.30
 
 另外，当前 KPI 会从 `weather_latest` 关联天气快照，但**告警规则没有使用天气**，也没有接入预报天气/NAS 流控。
 
-## 四、当前“实时”状态
+## 四、历史回放示例
 
-目前：
+以下为历史演示状态，实际运行请检查日志与消费位点。
 
 - Spark Streaming、HBase sink 进程都在运行；
 - 但 Kafka `flight-events` 的 offset 已停止增长，回放已结束；
@@ -114,9 +105,9 @@ python -I collector/flight_replay.py --start-date 2019-01-01 --end-date 2019-01-
 ## 五、当前实现的主要限制
 
 1. **告警是反应式的**：依赖已起飞航班的 `dep_delay`，不是预测。
-2. **无告警去重**：`ads_alerts` 没有唯一键，窗口在 update 模式或 checkpoint 重启后可能重复插入；876 条里包含重复/多次更新。
+2. **告警写入约束**：既有表无唯一键，所有写入方都需沿用 KPI 行锁协议。
 3. **告警时间语义**：`alert_time` 是窗口起点，不是检测时刻；真正检测时间可看 `created_at`。
-4. **告警无冷却/升级机制**：同一机场可能连续多分钟重复告警。
+4. **告警无跨窗口冷却机制**：同一机场可能连续多分钟重复告警。
 5. **天气未参与告警**：只有 KPI 关联了天气字段，规则未使用能见度/风速/降水。
 6. **预测未在线化**：ML 模型没有接入流式链路。
 

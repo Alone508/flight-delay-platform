@@ -11,8 +11,8 @@ AWC / Open-Meteo ─► weather_collector.py ─► data/logs/weather_events.log
                                                                                   └─► HDFS /flight/ods/weather
 CSV ─► Spark clean_dwd.py ─► DWD Parquet ─► ads_stats.py ─► MySQL ADS / HDFS DWS
 DWD + 历史天气 ─► train_model.py ─► MLlib 模型 / ads_predictions / ads_model_metrics
-Kafka ─► realtime_kpi.py ─► ads_realtime_kpi + ads_alerts + HDFS DWS
-Kafka ─► hbase_sink.py ─► HBase flight_detail / airport_realtime
+Kafka ─► realtime_kpi.py ─► ads_realtime_kpi + ads_alerts + HDFS DWS + HBase airport_realtime
+Kafka ─► hbase_sink.py ─► HBase flight_detail
 MySQL / HBase REST 8085 ─► Spring Boot 8080 ─► Vue 5173
 ```
 
@@ -65,7 +65,7 @@ scripts/run-batch.sh        # DWD -> ADS -> 航班索引 -> 模型训练
 - `spark/batch/clean_dwd.py`：ODS CSV → DWD Parquet（`/flight/dwd/flight/dt=YYYYMMDD`），2,999,864 行。
 - `spark/batch/ads_stats.py`：航司/机场准点率、五类延误原因、航线、热力图 → MySQL + HDFS DWS。
 - `spark/batch/ads_flight_list.py`：回放窗口 2019-01 的航班索引 → `ads_flight_list`（前端分页，与 HBase 明细对齐）。
-- `spark/batch/train_model.py`：时间切分 2019-2021 训练 / 2022 验证 / 2023 测试；LR/RF/GBT；目标编码只用训练集；天气与拥堵特征；验证集按 F1 调阈值；指标写 `ads_model_metrics`，Top 5000 风险航班写 `ads_predictions`。GBT 测试 AUC **0.6790**（超过基线 0.65；0.72 目标未达，原因见 `docs/MODEL.md`）。
+- `spark/batch/train_model.py`：时间切分 2019-2021 训练 / 2022 验证 / 2023 测试；LR/RF/GBT；目标编码只用训练集；天气与拥堵特征；验证集按 F1 调阈值；指标写 `ads_model_metrics`，Top 5000 风险航班写 `ads_predictions`。旧版 GBT 测试 AUC **0.6790**（超过基线 0.65；0.72 目标未达，原因见 `docs/MODEL.md`）。
 - **完整训练报告**：[docs/训练报告.md](docs/训练报告.md)（数据、特征、超参数、各版本指标、混淆矩阵、特征重要性、局限与优化方向）。
 
 ## 目录
@@ -85,6 +85,7 @@ docs/         实施计划、环境说明
 ## 验收
 
 ```bash
+.venv/bin/python scripts/test_correctness.py  # 本地 Spark 和 MySQL 临时表回归
 scripts/verify_stack.sh --with-spark
 scripts/verify_api.sh
 scripts/sqoop-export-demo.sh          # HDFS -> MySQL 的 Sqoop export 演示
@@ -99,6 +100,11 @@ curl --noproxy '*' 'localhost:8080/api/flights?page=1&size=5'
 export PATH=$HOME/apps/node20/bin:$PATH
 node web/scripts/screenshot.mjs      # 输出 /tmp/shot-*.png，四页 + 明细弹窗
 ```
+
+## 数据口径
+
+- [实时统计与告警](docs/PRED.md) 按未取消且起飞延误已知的样本计算，机场分钟统计由 Spark 统一写入。
+- [模型说明](docs/MODEL.md) 区分 v2 与历史训练结果。代码更新不会重写旧模型、预测表或回放记录。
 
 ## 已验证结果
 

@@ -32,7 +32,7 @@ if [ -f "$LOGDIR/hbase_sink.pid" ] && kill -0 "$(cat "$LOGDIR/hbase_sink.pid")" 
   echo "hbase_sink already running"
 else
   nohup "$PROJECT_DIR/.venv/bin/python" -I -u "$PROJECT_DIR/spark/streaming/hbase_sink.py" \
-    --starting-offsets latest > "$LOGDIR/hbase_sink.out" 2>&1 &
+    --starting-offsets earliest > "$LOGDIR/hbase_sink.out" 2>&1 &
   echo $! > "$LOGDIR/hbase_sink.pid"
   echo "hbase_sink started (pid $!)"
 fi

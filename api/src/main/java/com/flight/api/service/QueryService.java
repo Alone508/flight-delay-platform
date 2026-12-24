@@ -19,7 +19,10 @@ public class QueryService {
     public List<Map<String, Object>> realtimeKpi() {
         return jdbc.queryForList(
                 "SELECT k.stat_time, k.airport, a.name AS airport_name, a.city, a.latitude, a.longitude, " +
-                "k.departures, k.delayed_flights, k.cancelled, k.avg_dep_delay, k.ontime_rate, " +
+                "k.departures, k.delayed_flights, k.cancelled, " +
+                "k.departures - k.cancelled AS eligible, " +
+                "IF(k.departures > k.cancelled, k.avg_dep_delay, NULL) AS avg_dep_delay, " +
+                "1 - k.delayed_flights / NULLIF(k.departures - k.cancelled, 0) AS ontime_rate, " +
                 "k.visib, k.wind, k.flight_category " +
                 "FROM ads_realtime_kpi k LEFT JOIN dim_airport a ON a.airport_code = k.airport " +
                 "WHERE k.stat_time = (SELECT MAX(stat_time) FROM ads_realtime_kpi) " +
@@ -30,8 +33,9 @@ public class QueryService {
         return jdbc.queryForList(
                 "SELECT stat_time, SUM(departures) AS departures, " +
                 "SUM(delayed_flights) AS delayed_flights, SUM(cancelled) AS cancelled, " +
-                "AVG(avg_dep_delay) AS avg_dep_delay, " +
-                "1 - SUM(delayed_flights) / NULLIF(SUM(departures), 0) AS ontime_rate " +
+                "SUM(departures - cancelled) AS eligible, " +
+                "SUM(avg_dep_delay * (departures - cancelled)) / NULLIF(SUM(departures - cancelled), 0) AS avg_dep_delay, " +
+                "1 - SUM(delayed_flights) / NULLIF(SUM(departures - cancelled), 0) AS ontime_rate " +
                 "FROM ads_realtime_kpi " +
                 "WHERE stat_time >= DATE_SUB((SELECT MAX(stat_time) FROM ads_realtime_kpi), INTERVAL ? MINUTE) " +
                 "GROUP BY stat_time ORDER BY stat_time", minutes);
@@ -88,8 +92,17 @@ public class QueryService {
 
     public List<Map<String, Object>> alerts(int limit) {
         return jdbc.queryForList(
-                "SELECT id, alert_time, airport, level, reason, avg_delay, delayed_ratio " +
-                "FROM ads_alerts ORDER BY alert_time DESC, id DESC LIMIT ?", limit);
+                "SELECT MAX(a.id) AS id, k.stat_time AS alert_time, k.airport, " +
+                "IF(k.avg_dep_delay > 60 OR 2 * k.delayed_flights > k.departures - k.cancelled, " +
+                "'CRITICAL', 'WARN') AS level, k.avg_dep_delay AS avg_delay, " +
+                "k.delayed_flights / NULLIF(k.departures - k.cancelled, 0) AS delayed_ratio, " +
+                "CONCAT('avg_dep_delay=', ROUND(k.avg_dep_delay, 1), ', delayed_ratio=', " +
+                "ROUND(k.delayed_flights / NULLIF(k.departures - k.cancelled, 0), 2)) AS reason " +
+                "FROM ads_realtime_kpi k JOIN ads_alerts a ON a.airport=k.airport AND a.alert_time=k.stat_time " +
+                "WHERE k.stat_time=(SELECT MAX(stat_time) FROM ads_realtime_kpi) " +
+                "AND k.departures > k.cancelled AND (k.avg_dep_delay > 30 " +
+                "OR 10 * k.delayed_flights > 3 * (k.departures - k.cancelled)) " +
+                "GROUP BY k.stat_time, k.airport ORDER BY avg_delay DESC, id DESC LIMIT ?", limit);
     }
 
     public List<Map<String, Object>> predictionsTop(int limit) {
@@ -102,7 +115,10 @@ public class QueryService {
     public List<Map<String, Object>> modelMetrics() {
         return jdbc.queryForList(
                 "SELECT model_name, model_version, auc, val_auc, threshold, accuracy, f1, " +
-                "precision_score, recall_score, confusion_matrix, feature_importance, train_time " +
+                "precision_score, recall_score, " +
+                "CASE WHEN precision_score + recall_score = 0 THEN 0 " +
+                "ELSE 2 * precision_score * recall_score / (precision_score + recall_score) END AS positive_f1, " +
+                "confusion_matrix, feature_importance, train_time " +
                 "FROM ads_model_metrics ORDER BY train_time DESC");
     }
 
