@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from collector.flight_replay import plan_weather, departure_index, recent_counts, load_rows, replay
 from spark.batch.select_preflight import evaluate, tune
 import numpy as np
-from spark.streaming.preflight import DEFAULT_MODEL, apply, connect, features, probability
+from spark.streaming.preflight import DEFAULT_MODEL, apply, load_model, calibrate, connect, features, probability
 
 
 class PreflightTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class PreflightTests(unittest.TestCase):
         self.df = load_rows(csv, "2023-01-02", "2023-01-02")
         self.path = root / "events"
         self.offset = root / "state"
-        self.model = json.loads(DEFAULT_MODEL.read_text())
+        self.model = load_model()
 
     def play(self, limit=None):
         weather = {("JFK", "2023-01-01", 21): {"wind": 4., "precip": 1.},
@@ -105,6 +105,30 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(improves(good, base))
         for change in (dict(recall=.59), dict(positive_f1=.4), dict(roc_auc=.65)):
             self.assertFalse(improves(dict(good, **change), base))
+
+    def test_calibration(self):
+        from scipy.special import expit, logit
+        old = load_model(DEFAULT_MODEL.with_name("preflight-v3.1.json"))
+        self.assertEqual(calibrate(.4, 1, None), .4)
+        for plan in self.play()[:2]:
+            x = features(plan)
+            params = self.model["horizons"][str(x["lead"])]["calibration"]
+            raw = probability(old, x)
+            for month in range(1, 13):
+                expected = expit(params["slope"] * logit(raw) + params["intercepts"][month - 1])
+                self.assertAlmostEqual(calibrate(raw, month, params), expected)
+                if month == x["season"]:
+                    self.assertAlmostEqual(probability(self.model, x), expected)
+            self.assertEqual(calibrate(0., 1, params), 0.)
+            self.assertEqual(calibrate(1., 1, params), 1.)
+
+    def test_policy_validation(self):
+        policy = json.loads(DEFAULT_MODEL.read_text())
+        invalid = self.path.with_suffix(".json")
+        policy["horizons"]["30"]["watch_threshold"] = 1
+        invalid.write_text(json.dumps(policy))
+        with self.assertRaises(ValueError):
+            load_model(invalid)
 
     def test_version_and_fallback(self):
         self.assertEqual(self.model["schema"], 2)

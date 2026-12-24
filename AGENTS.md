@@ -26,7 +26,8 @@
 ### 航班级起飞前预警
 
 - 详见 `docs/PRED.md`。保留普通回放语义。预测回放加 --predict，限 2023 年及以后的留出数据。计划事件只能含计划字段、小时计划量、评分前已可判定的同机场起飞统计和已完整结束的天气小时。不可读取本航班实际延误、取消、备降或测试集分数。训练和在线输入必须同口径。
-- `spark/batch/fit_preflight.py` 使用 train_preflight.py 的全量特征，按提前量训练。select_preflight.py 只按验证集选权重与阈值，第四阶段产物 preflight-v2.json。第五阶段使用 dynamic_snapshot.py 和 fit_dynamic.py，默认 preflight-v3.1.json。验证 ROC-AUC 和正类 F1 须同时超过基线且召回率至少 60%，逐提前量决定。运行 scripts/verify_dynamic.py 对照回放和 Spark 特征。每次使用新工作目录和版本名，保留 v1 回滚。启动脚本检查 `sql/preflight.sql`，独立 Kafka 消费者 `spark/streaming/preflight.py` 加载 PREFLIGHT_MODEL 或默认文件，数据库提交后再提交消费位点。原有流作业继续仅统计 flight_status。预测模式下 flight_result 才写 HBase 明细。
+- `spark/batch/fit_preflight.py` 使用 train_preflight.py 的全量特征，按提前量训练。select_preflight.py 只按验证集选权重与阈值，第四阶段产物 preflight-v2.json。第五阶段使用 dynamic_snapshot.py 和 fit_dynamic.py，基线 preflight-v3.1.json。验证 ROC-AUC 和正类 F1 须同时超过基线且召回率至少 60%，逐提前量决定。运行 scripts/verify_dynamic.py 对照回放和 Spark 特征。每次使用新工作目录和版本名，保留 v1 回滚。启动脚本检查 `sql/preflight.sql`，独立 Kafka 消费者 `spark/streaming/preflight.py` 加载 PREFLIGHT_MODEL 或默认文件，数据库提交后再提交消费位点。原有流作业继续仅统计 flight_status。预测模式下 flight_result 才写 HBase 明细。
+- 第六阶段默认 preflight-v3.2.json 是校准策略，依赖 v3.1 权重。统一通过 `load_model` 加载，禁止重复校准。原分保留于 features.raw_score，score 存校准概率。只有预警和高风险计为 warned，比较同版本及时评分，按航班与按时点指标分开。校准与复现见 `docs/第六阶段预警报告.md`。
 - 以 run_id、seq 和 horizon 对评分去重，禁止重试时覆盖首次评分时间或版本。120 / 30 分钟各一次，最新有效评分可解除旧预警。结果先到也需关联，计入效果的评分必须早于截止时间和结果。页面及接口按模型版本与预测时点分别报告。风险预警和机场统计告警分开。
 - 加载环境并初始化回放和预测表后运行 `.venv/bin/python scripts/test_preflight.py`。服务用 scripts/start-streaming.sh 和 scripts/stop-streaming.sh 管理。部署前端后确认 /api/predictions/realtime 正常，后端重打 JAR 前先停旧 API，避免运行中覆盖包导致类加载失败。
 

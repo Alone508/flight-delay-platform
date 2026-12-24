@@ -109,27 +109,52 @@ public class QueryService {
     public Map<String, Object> preflight(String run) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("run_id", run);
-        // A newer 30-minute estimate supersedes the 120-minute one, even after a downgrade.
-        String current = "WITH current_scores AS (SELECT e.*, ROW_NUMBER() OVER " +
-                "(PARTITION BY seq ORDER BY horizon ASC) rn FROM preflight_evaluation e " +
-                "WHERE run_id=? AND timely=1 AND result_at IS NULL AND departure_marker IS NULL " +
-                "AND deadline>UTC_TIMESTAMP(6)) ";
+        // Compare timely estimates in business-time order, independent of Kafka delivery order.
+        String levels = "WITH graded AS (SELECT e.*, features->>'$.raw_score' raw_score, " +
+                "CASE WHEN score>COALESCE(features->>'$.high_threshold',2*threshold) THEN 3 " +
+                "WHEN warned THEN 2 WHEN score>features->>'$.watch_threshold' THEN 1 ELSE 0 END grade " +
+                "FROM preflight_evaluation e WHERE run_id=?), ";
+        String changes = levels + "tracked AS (SELECT g.*, p.score previous_score, " +
+                "ELT(g.grade+1,'LOW','WATCH','WARN','CRITICAL') risk, " +
+                "CASE WHEN NOT g.timely THEN 'LATE' WHEN p.seq IS NULL THEN 'FIRST' " +
+                "WHEN p.grade<2 AND g.grade>=2 THEN 'NEW' WHEN p.grade>=2 AND g.grade<2 THEN 'CLEARED' " +
+                "WHEN g.grade>p.grade THEN 'UP' WHEN g.grade<p.grade THEN 'DOWN' " +
+                "WHEN g.warned THEN 'PERSISTENT' ELSE 'STABLE' END transition_type " +
+                "FROM graded g LEFT JOIN graded p ON g.seq=p.seq AND g.model_version=p.model_version " +
+                "AND g.horizon=30 AND p.horizon=120 AND p.timely=1) ";
+        String current = changes + ", current_scores AS (SELECT t.*, ROW_NUMBER() OVER " +
+                "(PARTITION BY seq ORDER BY horizon ASC) rn FROM tracked t " +
+                "WHERE timely=1 AND result_at IS NULL AND departure_marker IS NULL AND deadline>UTC_TIMESTAMP(6)) ";
         data.put("upcoming", jdbc.queryForList(current +
                 "SELECT seq,airline,fl_number,origin,dest,scheduled_time,horizon,score,threshold,model_version, " +
-                "scored_at,minutes_ahead,CASE WHEN score>COALESCE(features->>'$.high_threshold',2*threshold) THEN 'CRITICAL' " +
-                "WHEN warned THEN 'WARN' ELSE 'LOW' END risk, COUNT(*) OVER() active_count, " +
-                "SUM(warned) OVER() alert_count FROM current_scores WHERE rn=1 ORDER BY score DESC,seq LIMIT 30", run));
+                "scored_at,minutes_ahead,risk,raw_score,previous_score,transition_type,COUNT(*) OVER() active_count, " +
+                "SUM(warned) OVER() alert_count,SUM(grade=3) OVER() critical_count, SUM(grade=1) OVER() watch_count " +
+                "FROM current_scores WHERE rn=1 ORDER BY grade DESC,score DESC,seq LIMIT 30", run));
+        data.put("flights", jdbc.queryForList(levels +
+                "per_flight AS (SELECT model_version,seq,MAX(actual) actual,MAX(warned) alerted, " +
+                "MAX(IF(warned,minutes_ahead,NULL)) first_lead,MAX(grade=3) critical, " +
+                "MAX(IF(horizon=120,warned,NULL)) early_warn,MAX(IF(horizon=30,warned,NULL)) late_warn " +
+                "FROM graded WHERE timely=1 GROUP BY model_version,seq) " +
+                "SELECT model_version,COUNT(actual) evaluated,SUM(IF(alerted AND actual=1,1,0)) hits, " +
+                "SUM(IF(alerted AND actual=0,1,0)) false_alarms,SUM(IF(NOT alerted AND actual=1,1,0)) misses, " +
+                "SUM(IF(critical AND actual=1,1,0)) critical_hits,SUM(critical AND actual IS NOT NULL) critical_evaluated, " +
+                "AVG(IF(actual IS NOT NULL,first_lead,NULL)) avg_first_lead, " +
+                "SUM(IF(early_warn=0 AND late_warn=1,1,0)) new_count, " +
+                "SUM(IF(early_warn=1 AND late_warn=0,1,0)) cleared_count, " +
+                "SUM(IF(early_warn=1 AND late_warn=1,1,0)) persistent_count " +
+                "FROM per_flight GROUP BY model_version", run));
         data.put("metrics", jdbc.queryForList(
                 "SELECT model_version,horizon,threshold,COUNT(*) scored,SUM(1-timely) late, " +
                 "SUM(timely AND warned) warnings, SUM(timely AND actual IS NOT NULL) evaluated, " +
                 "SUM(timely AND actual IS NOT NULL AND warned) predicted_positive, " +
                 "SUM(IF(timely AND actual=1,1,0)) positives,SUM(IF(timely AND actual=1 AND warned,1,0)) hits, " +
+                "AVG(IF(timely AND actual IS NOT NULL,POW(score-actual,2),NULL)) brier, " +
                 "AVG(IF(timely AND warned, minutes_ahead,NULL)) avg_lead " +
                 "FROM preflight_evaluation WHERE run_id=? GROUP BY model_version,horizon,threshold " +
                 "ORDER BY MAX(scored_at) DESC,horizon DESC", run));
-        data.put("results", jdbc.queryForList(
+        data.put("results", jdbc.queryForList(changes +
                 "SELECT seq,airline,fl_number,origin,dest,horizon,score,warned,timely,actual,cancelled,diverted," +
-                "arr_delay,minutes_ahead,result_at FROM preflight_evaluation WHERE run_id=? AND result_at IS NOT NULL " +
+                "arr_delay,minutes_ahead,result_at,risk,raw_score,previous_score,transition_type,model_version FROM tracked WHERE result_at IS NOT NULL " +
                 "ORDER BY result_at DESC,seq,horizon DESC LIMIT 20", run));
         return data;
     }

@@ -9,7 +9,28 @@ from pathlib import Path
 import mysql.connector
 from kafka import KafkaConsumer
 
-DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/preflight-v3.1.json"
+DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/preflight-v3.2.json"
+
+
+def load_model(path=DEFAULT_MODEL):
+    model = json.loads(Path(path).read_text())
+    if "base" not in model:
+        return model
+    # The policy references immutable local weights, never a path from an event.
+    if model["base"] != "preflight-v3.1" or set(model["horizons"]) != {"120", "30"}:
+        raise ValueError("unsupported calibration base or horizons")
+    base = json.loads(DEFAULT_MODEL.with_name("preflight-v3.1.json").read_text())
+    if base["version"] != model["base"]:
+        raise ValueError("incorrect calibration base")
+    for lead, config in model["horizons"].items():
+        params = config["calibration"]
+        if not (0 < config["watch_threshold"] < config["threshold"] < config["high_threshold"] < 1
+                and len(params["intercepts"]) == 12 and 0 < params["slope"] < math.inf
+                and all(map(math.isfinite, params["intercepts"]))):
+            raise ValueError("invalid alert policy")
+        base["horizons"][lead].update(config)
+    base["version"] = model["version"]
+    return base
 
 
 def utc(text):
@@ -63,9 +84,21 @@ def tree_value(node, x):
     return node
 
 
+def calibrate(raw, month, params):
+    if not params or raw in (0., 1.):
+        return raw
+    z = params["slope"] * math.log(raw / (1 - raw)) + params["intercepts"][month - 1]
+    return 1 / (1 + math.exp(-max(-700., min(700., z))))
+
+
 def probability(model, x):
     if model.get("schema") == 2:
-        return probability(model["horizons"][str(x["lead"])], x)
+        model = model["horizons"][str(x["lead"])]
+    raw = raw_probability(model, x)
+    return calibrate(raw, x["season"], model["calibration"]) if "calibration" in model else raw
+
+
+def raw_probability(model, x):
     if model.get("kind") == "lightgbm":
         row = dict(x, route=x["origin"] + "/" + x["dest"],
                    carrier_origin=x["airline"] + "/" + x["origin"])
@@ -97,6 +130,10 @@ def apply(cur, event, model):
         selected = model["horizons"][str(event["lead"])] if model["schema"] == 2 else model
         x = features(event)
         x["high_threshold"] = selected.get("high_threshold", 2 * selected["threshold"])
+        raw = raw_probability(selected, x)
+        score = calibrate(raw, x["season"], selected.get("calibration"))
+        if "calibration" in selected:
+            x.update(raw_score=raw, watch_threshold=selected["watch_threshold"])
         speed = float(event["speedup"]) if run != "live" else 1.
         if not math.isfinite(speed) or speed <= 0:
             raise ValueError("invalid clock rate")
@@ -109,7 +146,7 @@ def apply(cur, event, model):
             "ON DUPLICATE KEY UPDATE seq=VALUES(seq)",
             (run, seq, event["lead"], x["airline"], flight["fl_number"], x["origin"], x["dest"],
              event["scheduled_time"], event["source_time"], deadline, speed, model["version"],
-             probability(selected, x), selected["threshold"], json.dumps(x, allow_nan=False)))
+             score, selected["threshold"], json.dumps(x, allow_nan=False)))
     elif event["event_type"] == "flight_status":
         cur.execute("INSERT INTO preflight_outcome (run_id,seq,departure_marker) VALUES (%s,%s,%s) "
                     "ON DUPLICATE KEY UPDATE departure_marker=COALESCE(departure_marker,VALUES(departure_marker))",
@@ -131,7 +168,7 @@ def connect():
 
 
 def main():
-    model = json.loads(Path(os.getenv("PREFLIGHT_MODEL", DEFAULT_MODEL)).read_text())
+    model = load_model(os.getenv("PREFLIGHT_MODEL", DEFAULT_MODEL))
     configs = [model["horizons"][k] for k in ("120", "30")] if model["schema"] == 2 else [model]
     if model["schema"] not in (1, 2) or any(not 0 < item["threshold"] < 1 for item in configs):
         raise ValueError("unsupported model")
