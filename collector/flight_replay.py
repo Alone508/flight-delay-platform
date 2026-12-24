@@ -13,6 +13,8 @@ speedup=1440 表示 1 个历史日压缩到 1 个现实分钟。
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
+from collections import defaultdict
 import datetime as dt
 import json
 import os
@@ -165,6 +167,27 @@ def timeline(df, predict):
     return sorted(items)
 
 
+def departure_index(df):
+    """Prefix counts for prior flights, scoped to local day and origin, sorted by schedule."""
+    index = defaultdict(lambda: ([], [0]))
+    for row in df.itertuples():
+        delay = num(row.DEP_DELAY, None)
+        if num(row.CANCELLED) or delay is None:
+            continue
+        times, late = index[(row.FL_DATE, row.ORIGIN)]
+        times.append(row.source_dt)
+        late.append(late[-1] + int(delay >= 15))
+    return index
+
+
+def recent_counts(index, row, when):
+    # Only include flights whose 15-minute delay status is already observable.
+    times, late = index[(row.FL_DATE, row.ORIGIN)]
+    start = bisect_left(times, when - dt.timedelta(minutes=195))
+    end = bisect_left(times, when - dt.timedelta(minutes=15))
+    return {"count": end - start, "late": late[end] - late[start]}
+
+
 def forecast_event(row, when, kind, lead, weather, speedup):
     now = dt.datetime.now(dt.timezone.utc)
     if kind == "flight_plan":
@@ -190,6 +213,7 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
     if predict:
         if df.source_dt.min().year < 2023:
             raise ValueError("预测模式需使用 2023 年起的留出数据")
+        departures = departure_index(df)
         df = df.assign(scheduled=df.groupby(["ORIGIN", df.source_dt.dt.floor("h")])["event_id"].transform("size"))
     items = timeline(df, predict)
     with out_path.open("a", encoding="utf-8") as fh:
@@ -232,6 +256,8 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
                     event = (forecast_event(row, src, kind, lead, weather, speedup) if predict
                              else build_event(row, dt.datetime.now(dt.timezone.utc)))
                     event.update(run_id=state["run_id"], seq=i + 1)
+                    if kind == "flight_plan":
+                        event["recent"] = recent_counts(departures, row, src)
                     if kind == "flight_status":
                         event["weather"] = weather.get((row.ORIGIN, row.FL_DATE, src.hour))
                     fh.write(json.dumps(event, allow_nan=False) + "\n")

@@ -9,7 +9,9 @@ from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from collector.flight_replay import load_rows, replay
+from collector.flight_replay import departure_index, recent_counts, load_rows, replay
+from spark.batch.select_preflight import evaluate, tune
+import numpy as np
 from spark.streaming.preflight import DEFAULT_MODEL, apply, connect, features, probability
 
 
@@ -61,6 +63,40 @@ class PreflightTests(unittest.TestCase):
         a["weather_at"] = a["scheduled_time"]
         with self.assertRaises(ValueError):
             features(a)
+
+    def test_history_cutoff(self):
+        row = self.df.iloc[0]
+        index = departure_index(self.df)
+        for minutes, expected in [(15, 0), (16, 1), (195, 1), (196, 0)]:
+            x = recent_counts(index, row, row.source_dt + dt.timedelta(minutes=minutes))
+            self.assertEqual(x, {"count": expected, "late": 0})
+        self.df.loc[0, "DEP_DELAY"] = "120"
+        self.assertEqual(recent_counts(departure_index(self.df), row,
+                                      row.source_dt + dt.timedelta(minutes=16))["late"], 1)
+
+    def test_version_and_fallback(self):
+        self.assertEqual(self.model["schema"], 2)
+        old = json.loads(DEFAULT_MODEL.with_name("preflight-lr-v1.json").read_text())
+        for event in self.play():
+            if event["event_type"] != "flight_plan":
+                continue
+            event.pop("recent")
+            x = features(event)
+            self.assertAlmostEqual(x["recent_rate"], .18)
+            selected = self.model["horizons"][str(event["lead"])]
+            self.assertGreater(selected["high_threshold"], selected["threshold"])
+            self.assertEqual(probability(self.model, x), probability(selected, x))
+            self.assertTrue(0 < probability(old, x) < 1)
+
+    def test_tied_scores_and_validation_floor(self):
+        y = np.array([1., 0., 1., 0.])
+        p = np.array([.8, .6, .6, .1])
+        cut = tune(y, p)
+        result = evaluate(y, p, cut)
+        self.assertAlmostEqual(result["roc_auc"], .875)
+        self.assertAlmostEqual(result["positive_f1"], .8)
+        self.assertGreaterEqual(result["recall"], .6)
+        self.assertEqual(evaluate(y, p, .6)["warnings"], 1)
 
     def test_out_of_order_and_retry(self):
         # A private transaction is rolled back even when an assertion fails.

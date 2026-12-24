@@ -116,7 +116,7 @@ public class QueryService {
                 "AND deadline>UTC_TIMESTAMP(6)) ";
         data.put("upcoming", jdbc.queryForList(current +
                 "SELECT seq,airline,fl_number,origin,dest,scheduled_time,horizon,score,threshold,model_version, " +
-                "scored_at,minutes_ahead,CASE WHEN score>=2*threshold THEN 'CRITICAL' " +
+                "scored_at,minutes_ahead,CASE WHEN score>COALESCE(features->>'$.high_threshold',2*threshold) THEN 'CRITICAL' " +
                 "WHEN warned THEN 'WARN' ELSE 'LOW' END risk, COUNT(*) OVER() active_count, " +
                 "SUM(warned) OVER() alert_count FROM current_scores WHERE rn=1 ORDER BY score DESC,seq LIMIT 30", run));
         data.put("metrics", jdbc.queryForList(
@@ -143,12 +143,10 @@ public class QueryService {
 
     public List<Map<String, Object>> modelMetrics() {
         return jdbc.queryForList(
-                "SELECT model_name, model_version, auc, val_auc, threshold, accuracy, f1, " +
-                "precision_score, recall_score, " +
+                "SELECT m.*, " +
                 "CASE WHEN precision_score + recall_score = 0 THEN 0 " +
-                "ELSE 2 * precision_score * recall_score / (precision_score + recall_score) END AS positive_f1, " +
-                "confusion_matrix, feature_importance, train_time " +
-                "FROM ads_model_metrics ORDER BY train_time DESC");
+                "ELSE 2 * precision_score * recall_score / (precision_score + recall_score) END AS positive_f1 " +
+                "FROM ads_model_metrics m ORDER BY train_time DESC");
     }
 
     public List<Map<String, Object>> airports() {

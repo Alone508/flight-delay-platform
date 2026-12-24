@@ -2,15 +2,19 @@
 
 > 更完整的训练细节、各版本对比、混淆矩阵、特征重要性与优化方向见 [训练报告.md](训练报告.md)。
 
-## 在线预警模型 preflight-lr-v1
+## 当前版本
+
+详见[第四阶段训练报告](第四阶段训练报告.md)。在线默认 preflight-v2，离线为 GBT v2.1。下文保留历史配置和复现方式。
+
+## 历史在线预警模型 preflight-lr-v1
 
 离线 GBT 所需特征在提前评分时未必可得。在线路径使用独立的 Spark MLlib 二分类逻辑回归，导出数值系数、类别独热权重、截距和阈值到 `spark/models/preflight-lr-v1.json`。未知类别权重为 0。计划特征包括航司、起降机场、起飞小时、星期、月份、距离、计划时长、同机场同小时计划量。天气使用预测前最后一个完整小时的风速、降水及缺失标记。两个提前量共享模型，天气随预测时点更新。详见 [事件和评估](PRED.md)。
 
-训练按航班哈希取约 10% 样本，每架航班构造两行。2019–2021 训练，2022 年至 12 月 27 日验证，按延误正类 F1 调阈值，2023 测试。当前产物阈值 0.15，测试 ROC-AUC 约 0.6383。训练器用 500 行对照 Spark 与导出系数计算的概率，绝对误差需小于 1e-9。风险分用于排序和分级，未经独立概率校准。
+训练按航班哈希取约 10% 样本，每架航班构造两行。2019–2021 训练，2022 年至 12 月 27 日验证，按延误正类 F1 调阈值，2023 测试。v1 产物阈值 0.15，测试 ROC-AUC 约 0.6383。训练器用 500 行对照 Spark 与导出系数计算的概率，绝对误差需小于 1e-9。风险分用于排序和分级，未经独立概率校准。
 
 ```bash
 source scripts/env.sh
-spark-submit --master 'local[2]' --driver-memory 1800m spark/batch/train_preflight.py --output spark/models/preflight-lr-v2.json
+spark-submit --master 'local[2]' --driver-memory 1800m spark/batch/train_preflight.py --output spark/models/preflight-lr-v1-replica.json
 ```
 
 每次使用新文件名，文件名即模型版本。通过环境变量 PREFLIGHT_MODEL 指向版本文件并重启 preflight 消费者，可切回旧文件回滚。建议在新批次开始前切换。历史评分保持原版本和阈值。以上操作独立于 run-batch.sh 和原离线模型。

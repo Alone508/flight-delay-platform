@@ -14,8 +14,9 @@
 
     <div class="grid cards" style="margin-bottom: 16px" v-if="latest">
       <div class="card"><h3>测试 AUC</h3><div class="metric">{{ fmt(latest.auc) }}</div></div>
+      <div class="card"><h3>测试 PR-AUC</h3><div class="metric">{{ fmt(latest.pr_auc) }}</div></div>
       <div class="card"><h3>验证 AUC</h3><div class="metric">{{ fmt(latest.val_auc) }}</div></div>
-      <div class="card"><h3>调优阈值</h3><div class="metric">{{ latest.threshold == null ? '—' : Number(latest.threshold).toFixed(2) }}</div></div>
+      <div class="card"><h3>调优阈值</h3><div class="metric">{{ latest.threshold == null ? '—' : Number(latest.threshold).toFixed(3) }}</div></div>
       <div class="card"><h3>Accuracy</h3><div class="metric">{{ pct(latest.accuracy) }}</div></div>
       <div class="card"><h3>延误 F1</h3><div class="metric">{{ fmt(latest.positive_f1) }}</div></div>
       <div class="card"><h3>加权 F1</h3><div class="metric">{{ fmt(latest.f1) }}</div></div>
@@ -32,14 +33,15 @@
       <h3>模型对比</h3>
       <p class="muted">旧版 RF / GBT 仅记录调优阈值，实际分类使用默认阈值。修复后的版本带 v2 标识。</p>
       <table class="table" v-if="metrics.length">
-        <thead><tr><th>模型</th><th>版本</th><th>验证 AUC</th><th>测试 AUC</th><th>阈值</th><th>Accuracy</th><th>延误 F1</th><th>加权 F1</th><th>训练时间</th></tr></thead>
+        <thead><tr><th>模型</th><th>版本</th><th>验证 AUC</th><th>测试 AUC</th><th>PR-AUC</th><th>阈值</th><th>Accuracy</th><th>延误 F1</th><th>加权 F1</th><th>训练时间</th></tr></thead>
         <tbody>
           <tr v-for="m in metrics" :key="m.model_version">
             <td>{{ m.model_name }}</td>
             <td class="mono">{{ m.model_version }}</td>
             <td>{{ fmt(m.val_auc) }}</td>
             <td>{{ fmt(m.auc) }}</td>
-            <td>{{ m.threshold == null ? '—' : Number(m.threshold).toFixed(2) }}</td>
+            <td>{{ fmt(m.pr_auc) }}</td>
+            <td>{{ m.threshold == null ? '—' : Number(m.threshold).toFixed(3) }}</td>
             <td>{{ pct(m.accuracy) }}</td>
             <td>{{ fmt(m.positive_f1) }}</td>
             <td>{{ fmt(m.f1) }}</td>

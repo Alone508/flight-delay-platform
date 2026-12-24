@@ -3,7 +3,7 @@
 ## 协作约定
 
 - 适用于整个仓库。先看 `git status --short` 和目标模块，保留用户已有改动。沿用现有分层、命名和脚本，仅改需求涉及的内容，避免顺手重构、格式化全库或升级依赖。
-- 入口见 `README.md`。环境看 `docs/ENVIRONMENT.md`，监控语义看 `docs/PRED.md`，模型看 `docs/MODEL.md` 和 `docs/训练报告.md`。实施计划是设计背景，`docs/RESULTS.md` 是历史验收记录。实际行为以当前代码、DDL 和运行结果为准。
+- 入口见 `README.md`。环境看 `docs/ENVIRONMENT.md`，监控语义看 `docs/PRED.md`，模型看 `docs/MODEL.md` 和 `docs/第四阶段训练报告.md`。实施计划是设计背景，`docs/RESULTS.md` 是历史验收记录。实际行为以当前代码、DDL 和运行结果为准。
 - 变更架构、数据契约、业务口径或启动验证方式时同步更新本文件及相关文档。不要记录密钥、临时 PID 或本次运行的统计值。
 
 ## 数据流与业务口径
@@ -25,8 +25,8 @@
 
 ### 航班级起飞前预警
 
-- 详见 `docs/PRED.md`。保留普通回放语义。预测回放加 --predict，限 2023 年及以后的留出数据。计划事件只能含计划字段、小时计划量和评分时已完整结束的天气小时。不可读取本航班实际延误、取消、备降或测试集分数。训练和在线输入必须同口径。
-- `spark/batch/train_preflight.py` 用 Spark MLlib 训练 LR，导出版本化 JSON。启动脚本检查 `sql/preflight.sql`，独立 Kafka 消费者 `spark/streaming/preflight.py` 加载 PREFLIGHT_MODEL 或默认文件，数据库提交后再提交消费位点。原有流作业继续仅统计 flight_status。预测模式下 flight_result 才写 HBase 明细。
+- 详见 `docs/PRED.md`。保留普通回放语义。预测回放加 --predict，限 2023 年及以后的留出数据。计划事件只能含计划字段、小时计划量、评分前已可判定的同机场起飞统计和已完整结束的天气小时。不可读取本航班实际延误、取消、备降或测试集分数。训练和在线输入必须同口径。
+- `spark/batch/fit_preflight.py` 使用 train_preflight.py 的全量特征，按提前量训练。select_preflight.py 只按验证集选权重与阈值，默认产物 preflight-v2.json。每次使用新工作目录和版本名，保留 v1 回滚。启动脚本检查 `sql/preflight.sql`，独立 Kafka 消费者 `spark/streaming/preflight.py` 加载 PREFLIGHT_MODEL 或默认文件，数据库提交后再提交消费位点。原有流作业继续仅统计 flight_status。预测模式下 flight_result 才写 HBase 明细。
 - 以 run_id、seq 和 horizon 对评分去重，禁止重试时覆盖首次评分时间或版本。120 / 30 分钟各一次，最新有效评分可解除旧预警。结果先到也需关联，计入效果的评分必须早于截止时间和结果。页面及接口按模型版本与预测时点分别报告。风险预警和机场统计告警分开。
 - 加载环境并初始化回放和预测表后运行 `.venv/bin/python scripts/test_preflight.py`。服务用 scripts/start-streaming.sh 和 scripts/stop-streaming.sh 管理。部署前端后确认 /api/predictions/realtime 正常，后端重打 JAR 前先停旧 API，避免运行中覆盖包导致类加载失败。
 
@@ -35,8 +35,8 @@
 - `collector/bootstrap_ods.py` 上传原始 CSV 至 /flight/ods/raw/flights 并初始化维度数据。原文件位置见 `data/README.md`。批处理读取原始 CSV，与 Flume 归档的回放事件分开。
 - `spark/batch/clean_dwd.py` 校验日期、机场、计划时间等，按日期、航司、航班号、始发地和计划起飞时间去重，写 /flight/dwd/flight 下按 dt 分区的 Parquet。
 - `ads_stats.py` 基于未取消且抵达延误有值的航班，按 arr_delay ≥ 15 分钟判定延误，产出航司和机场月榜、五类原因、航线统计和热力图，写 MySQL ADS 和 HDFS DWS。
-- `train_model.py` 还要求距离非空。历史小时天气由 `collector/weather_history.py` 准备。使用计划、拥堵、历史统计和天气等特征，v2 的小时量按日期、机场、计划起飞小时计算，含取消计划。目标编码只使用至少早三天的训练标签，天气取前一当地日同小时。禁止引入本航班实际延误和原因字段。2019–2021 训练、2022 验证、2023 测试。LR/RF/GBT 按验证 AUC 选模，验证延误正类 F1 调阈值。树模型用 setThresholds([1-t, t])，LR 用 setThreshold(t)。f1 保持加权口径，positive_f1 为延误正类。历史模型与 v2 必须分开解释。
-- 最佳模型和测试集预测按版本写 /flight/ml/model 和 /flight/dws/predictions。MySQL ads_model_metrics 保存指标，ads_predictions 默认保存风险最高的 5000 条。预测页下半部分展示离线结果，航班级预警独立评分。
+- `train_model.py` 还要求距离非空。历史小时天气由 `collector/weather_history.py` 准备。使用计划、拥堵、历史统计和天气等特征，v2 的小时量按日期、机场、计划起飞小时计算，含取消计划。目标编码只使用至少早三天的训练标签，v2.1 始发地天气取上一完整小时，目的地取前一当地日同小时。近期起飞统计只纳入同日计划起飞距评分时刻超过 15 分钟的已知状态。禁止引入本航班实际延误和原因字段。2019–2021 训练、2022 验证、2023 测试。LR/RF/GBT 按验证 AUC 选模，验证延误正类 F1 调阈值。树模型用 setThresholds([1-t, t])，LR 用 setThreshold(t)。f1 保持加权口径，positive_f1 为延误正类。历史模型与 v2 必须分开解释。
+- 最佳模型和测试集预测按版本写 /flight/ml/model 和 /flight/dws/predictions。MySQL ads_model_metrics 保存指标，ads_predictions 默认保存风险最高的 5000 条。发布会原子换表并保留旧表，需 CREATE、ALTER、DROP 等权限，按需设置 --min-val-auc。预测页下半部分展示离线结果，航班级预警独立评分。
 
 ## 接口与页面
 

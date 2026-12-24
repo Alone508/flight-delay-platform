@@ -1,4 +1,4 @@
-"""Low-latency inference for the exported Spark ML binary logistic regression."""
+"""Low-latency inference for versioned Spark ML classifiers."""
 import datetime as dt
 import json
 import math
@@ -9,7 +9,7 @@ from pathlib import Path
 import mysql.connector
 from kafka import KafkaConsumer
 
-DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/preflight-lr-v1.json"
+DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/preflight-v2.json"
 
 
 def utc(text):
@@ -31,14 +31,36 @@ def features(event):
         expected = issued.replace(minute=0, second=0, microsecond=0) - dt.timedelta(hours=1)
         if dt.datetime.fromisoformat(event["weather_at"]) != expected:
             raise ValueError("weather must refer to the last completed hour")
-    return dict(airline=f["airline"], origin=f["origin"], dest=f["dest"],
+    recent = event.get("recent") or {}
+    count, late = recent.get("count", 0), recent.get("late", 0)
+    if not 0 <= late <= count:
+        raise ValueError("invalid observed departure counts")
+    return dict(lead=lead, recent_count=count, recent_rate=(late + 0.9) / (count + 5),
+                clock=scheduled.hour, dow=scheduled.weekday(), season=scheduled.month,
+                airline=f["airline"], origin=f["origin"], dest=f["dest"],
                 hour=str(scheduled.hour), weekday=str(scheduled.weekday()), month=str(scheduled.month),
                 distance=f["distance"], duration=f["crs_elapsed_time"], scheduled=f["scheduled"],
                 wind=weather.get("wind") or 0., precip=weather.get("precip") or 0.,
                 weather_missing=int(weather.get("wind") is None))
 
 
+def tree_value(node, x):
+    while isinstance(node, list):
+        key, split, left, right = node
+        node = left if x[key] <= split else right
+    return node
+
+
 def probability(model, x):
+    if model.get("schema") == 2:
+        return probability(model["horizons"][str(x["lead"])], x)
+    if "ensemble" in model:
+        return sum(part["weight"] * probability(part["model"], x) for part in model["ensemble"])
+    if "trees" in model:
+        raw = sum(w * tree_value(node, x) for w, node in zip(model["weights"], model["trees"]))
+        if model["kind"] == "rf":
+            return raw / sum(model["weights"])
+        return 1 / (1 + math.exp(-2 * raw))
     z = model["intercept"] + sum(x[k] * v for k, v in model["numeric"].items())
     z += sum(v.get(x[k], 0.) for k, v in model["categories"].items())
     if not math.isfinite(z):
@@ -53,7 +75,9 @@ def apply(cur, event, model):
     if event["event_type"] == "flight_plan":
         if event["scheduled_time"][:10] < model["valid_from"]:
             raise ValueError("event predates holdout period")
+        selected = model["horizons"][str(event["lead"])] if model["schema"] == 2 else model
         x = features(event)
+        x["high_threshold"] = selected.get("high_threshold", 2 * selected["threshold"])
         speed = float(event["speedup"]) if run != "live" else 1.
         if not math.isfinite(speed) or speed <= 0:
             raise ValueError("invalid clock rate")
@@ -66,7 +90,7 @@ def apply(cur, event, model):
             "ON DUPLICATE KEY UPDATE seq=VALUES(seq)",
             (run, seq, event["lead"], x["airline"], flight["fl_number"], x["origin"], x["dest"],
              event["scheduled_time"], event["source_time"], deadline, speed, model["version"],
-             probability(model, x), model["threshold"], json.dumps(x, allow_nan=False)))
+             probability(selected, x), selected["threshold"], json.dumps(x, allow_nan=False)))
     elif event["event_type"] == "flight_status":
         cur.execute("INSERT INTO preflight_outcome (run_id,seq,departure_marker) VALUES (%s,%s,%s) "
                     "ON DUPLICATE KEY UPDATE departure_marker=COALESCE(departure_marker,VALUES(departure_marker))",
@@ -89,7 +113,8 @@ def connect():
 
 def main():
     model = json.loads(Path(os.getenv("PREFLIGHT_MODEL", DEFAULT_MODEL)).read_text())
-    if model["schema"] != 1 or not 0 < model["threshold"] < 1:
+    configs = [model["horizons"][k] for k in ("120", "30")] if model["schema"] == 2 else [model]
+    if model["schema"] not in (1, 2) or any(not 0 < item["threshold"] < 1 for item in configs):
         raise ValueError("unsupported model")
     consumer = KafkaConsumer(os.getenv("PREFLIGHT_TOPIC", "flight-events"),
                              bootstrap_servers="localhost:9092", group_id=os.getenv("PREFLIGHT_GROUP", "preflight-v1"),

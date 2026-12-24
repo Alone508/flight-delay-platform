@@ -19,5 +19,7 @@ spark-submit "${SPARK_CONF[@]}" "$PROJECT_DIR/spark/batch/ads_stats.py"
 echo "=== ads_flight_list ==="
 spark-submit "${SPARK_CONF[@]}" "$PROJECT_DIR/spark/batch/ads_flight_list.py"
 echo "=== train_model ==="
-spark-submit "${SPARK_CONF[@]}" "$PROJECT_DIR/spark/batch/train_model.py" --models lr,rf,gbt --tree-sample 0.4
+spark-submit "${SPARK_CONF[@]}" --conf spark.sql.shuffle.partitions=64 \
+  --conf spark.sql.adaptive.coalescePartitions.enabled=false \
+  "$PROJECT_DIR/spark/batch/train_model.py" --models lr,rf,gbt --tree-sample 1
 echo "batch done"

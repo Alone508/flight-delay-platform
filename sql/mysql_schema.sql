@@ -176,6 +176,7 @@ CREATE TABLE IF NOT EXISTS ads_model_metrics (
   model_version      VARCHAR(64) NOT NULL,
   auc                DOUBLE NULL,
   val_auc            DOUBLE NULL,
+  pr_auc             DOUBLE NULL,
   threshold          DOUBLE NULL,
   accuracy           DOUBLE NULL,
   f1                 DOUBLE NULL,

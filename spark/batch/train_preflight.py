@@ -15,15 +15,30 @@ CATEGORIES = ["airline", "origin", "dest", "hour", "weekday", "month"]
 NUMERIC = ["distance", "duration", "scheduled", "wind", "precip", "weather_missing"]
 
 
-def samples(spark):
+def recent_departures(schedule):
+    # Same-day samples, [issue - 195 min, issue - 15 min). The delay flag is known
+    # by 15 minutes after scheduled departure, even for a still-waiting flight.
+    minute = F.col("dep_hour") * 60 + F.substring("crs_dep_time", 3, 2).cast("int")
+    observed = F.when((F.col("cancelled") == 0) & F.col("dep_delay").isNotNull(),
+                      (F.col("dep_delay") >= 15).cast("int"))
+    for lead in (120, 30):
+        w = Window.partitionBy("fl_date", "origin").orderBy(minute).rangeBetween(-lead-195, -lead-16)
+        schedule = (schedule.withColumn(f"count_{lead}", F.count(observed).over(w))
+                    .withColumn(f"late_{lead}", F.coalesce(F.sum(observed).over(w), F.lit(0))))
+    return schedule
+
+
+def samples(spark, full=False):
     schedule = spark.read.parquet("hdfs://localhost:9000/flight/dwd/flight").select(
-        "fl_date", "origin", "dest", "fl_number", "crs_dep_time", "dep_hour", "arr_delay",
+        "fl_date", "origin", "dest", "fl_number", "crs_dep_time", "dep_hour", "arr_delay", "dep_delay", "diverted",
         "cancelled", "distance", "crs_elapsed_time", F.col("airline_code").alias("airline"))
     hour = Window.partitionBy("fl_date", "origin", "dep_hour")
+    if full:
+        schedule = recent_departures(schedule)
     # Count the schedule before filtering by outcomes or sampling.
     schedule = (schedule.withColumn("scheduled", F.count("*").over(hour))
                 .filter("cancelled=0 AND arr_delay IS NOT NULL AND distance IS NOT NULL")
-                .filter(F.pmod(F.xxhash64("fl_date", "airline", "origin", "fl_number"), F.lit(10)) == 0)
+                .filter(F.col("diverted") == 0 if full else F.pmod(F.xxhash64("fl_date", "airline", "origin", "fl_number"), F.lit(10)) == 0)
                 .withColumn("label", (F.col("arr_delay") >= 15).cast("double"))
                 .withColumn("hour", F.col("dep_hour").cast("string"))
                 .withColumn("weekday", F.expr("pmod(dayofweek(fl_date)+5,7)").cast("string"))
@@ -33,13 +48,23 @@ def samples(spark):
                 .withColumn("scheduled_time", F.to_timestamp(
                     F.concat_ws(" ", "fl_date", "crs_dep_time"), "yyyy-MM-dd HHmm"))
                 .withColumn("obs", F.expr("date_trunc('hour', scheduled_time - make_interval(0,0,0,0,0,lead,0)) - interval 1 hour")))
+    extra = []
+    if full:
+        count = F.when(F.col("lead") == 120, F.col("count_120")).otherwise(F.col("count_30"))
+        late = F.when(F.col("lead") == 120, F.col("late_120")).otherwise(F.col("late_30"))
+        schedule = (schedule.withColumn("recent_count", count)
+                    .withColumn("recent_rate", (late + 0.9) / (count + 5))
+                    .withColumn("clock", F.col("dep_hour").cast("double"))
+                    .withColumn("dow", F.col("weekday").cast("double"))
+                    .withColumn("season", F.col("month").cast("double")))
+        extra = ["recent_count", "recent_rate", "clock", "dow", "season"]
     weather = (spark.read.parquet("hdfs://localhost:9000/flight/dwd/weather_hourly")
                .select("origin", F.expr("cast(fl_date as timestamp) + make_interval(0,0,0,0,dep_hour,0,0)").alias("obs"),
                        "wind", "precip").dropDuplicates(["origin", "obs"]))
     return (schedule.join(weather, ["origin", "obs"], "left")
             .withColumn("weather_missing", F.col("wind").isNull().cast("double"))
             .fillna({"wind": 0., "precip": 0.})
-            .select("fl_date", "lead", "label", *NUMERIC, *CATEGORIES))
+            .select("fl_date", "lead", "label", *NUMERIC, *CATEGORIES, *extra))
 
 
 def threshold(scored):
@@ -52,6 +77,31 @@ def threshold(scored):
         count = sum(r.n for r in bins if r.bin > i)
         return 2 * tp / (positives + count) if positives + count else 0
     return max(range(5, 96), key=f1) / 100
+
+
+def fit_lr(train, numeric, reg):
+    indices = [k + "_idx" for k in CATEGORIES]
+    vectors = [k + "_oh" for k in CATEGORIES]
+    model = Pipeline(stages=[
+        StringIndexer(inputCols=CATEGORIES, outputCols=indices, handleInvalid="keep"),
+        OneHotEncoder(inputCols=indices, outputCols=vectors, dropLast=True),
+        VectorAssembler(inputCols=numeric + vectors, outputCol="features"),
+        LogisticRegression(maxIter=35, regParam=reg),
+    ]).fit(train)
+    return model
+
+
+def export_lr(model, numeric):
+    lr = model.stages[-1]
+    weights = lr.coefficients.toArray().tolist()
+    artifact = dict(intercept=lr.intercept, numeric=dict(zip(numeric, weights)),
+                    categories={})
+    offset = len(numeric)
+    for key, labels in zip(CATEGORIES, model.stages[0].labelsArray):
+        artifact["categories"][key] = dict(zip(labels, weights[offset:offset + len(labels)]))
+        offset += len(labels)
+    assert offset == len(weights)
+    return artifact
 
 
 def main():
@@ -69,29 +119,16 @@ def main():
     test = df.filter("fl_date >= '2023-01-01'")
     counts = [x.count() for x in (train, val, test)]
     print("feature rows by split", counts, flush=True)
-    indices = [k + "_idx" for k in CATEGORIES]
-    vectors = [k + "_oh" for k in CATEGORIES]
-    model = Pipeline(stages=[
-        StringIndexer(inputCols=CATEGORIES, outputCols=indices, handleInvalid="keep"),
-        OneHotEncoder(inputCols=indices, outputCols=vectors, dropLast=True),
-        VectorAssembler(inputCols=NUMERIC + vectors, outputCol="features"),
-        LogisticRegression(maxIter=35, regParam=0.01),
-    ]).fit(train)
+    model = fit_lr(train, NUMERIC, 0.01)
     def score(frame):
         return model.transform(frame).withColumn("score", vector_to_array("probability")[1])
     cut = threshold(score(val))
     pred = score(test).cache()
     auc = BinaryClassificationEvaluator().evaluate(pred)
+    artifact = export_lr(model, NUMERIC)
+    artifact.update(version=args.output.stem, schema=1, valid_from="2023-01-01",
+                    threshold=cut, split_rows=counts, test_auc=auc)
     lr = model.stages[-1]
-    weights = lr.coefficients.toArray().tolist()
-    artifact = dict(version=args.output.stem, schema=1, valid_from="2023-01-01",
-                    threshold=cut, intercept=lr.intercept, numeric=dict(zip(NUMERIC, weights)),
-                    categories={}, split_rows=counts, test_auc=auc)
-    offset = len(NUMERIC)
-    for key, labels in zip(CATEGORIES, model.stages[0].labelsArray):
-        artifact["categories"][key] = dict(zip(labels, weights[offset:offset + len(labels)]))
-        offset += len(labels)
-    assert offset == len(weights)
     for r in pred.select(*CATEGORIES, *NUMERIC, "score").limit(500).collect():
         margin = lr.intercept + sum(r[k] * v for k, v in artifact["numeric"].items())
         margin += sum(v.get(r[k], 0) for k, v in artifact["categories"].items())

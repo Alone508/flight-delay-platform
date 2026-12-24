@@ -23,12 +23,13 @@
         <h3>按预测时点评估</h3>
         <p class="muted">精确率和召回率只统计及时评分且有有效结果的航班。取消、备降及缺少到达时间的航班不参与评估。</p>
         <table class="table">
-          <thead><tr><th>模型 / 阈值</th><th>起飞前</th><th>评分</th><th>迟到</th><th>预警</th><th>平均预警提前量</th><th>已评估</th><th>精确率</th><th>召回率</th></tr></thead>
+          <thead><tr><th>模型 / 阈值</th><th>起飞前</th><th>评分</th><th>迟到</th><th>预警</th><th>平均预警提前量</th><th>已评估</th><th>精确率</th><th>召回率</th><th>延误 F1</th></tr></thead>
           <tbody><tr v-for="m in data.metrics" :key="m.model_version + m.horizon">
             <td>{{ m.model_version }} / {{ pct(m.threshold) }}</td><td>{{ m.horizon }} 分钟</td>
             <td>{{ m.scored }}</td><td>{{ m.late }}</td><td>{{ m.warnings }}</td>
             <td>{{ m.avg_lead == null ? '—' : Number(m.avg_lead).toFixed(1) + ' 分钟' }}</td>
             <td>{{ m.evaluated }}</td><td>{{ ratio(m.hits, m.predicted_positive) }}</td><td>{{ ratio(m.hits, m.positives) }}</td>
+            <td>{{ ratio(2 * m.hits, Number(m.predicted_positive) + Number(m.positives)) }}</td>
           </tr></tbody>
         </table>
         <h3>最近到达结果</h3>

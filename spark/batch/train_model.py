@@ -3,7 +3,7 @@
 
 用法：
   spark-submit --master 'local[4]' --driver-memory 2g spark/batch/train_model.py
-  spark-submit ... spark/batch/train_model.py --models lr,gbt --tree-sample 0.4
+  spark-submit ... spark/batch/train_model.py --models lr,gbt --tree-sample 1
 
 切分：2019-2021 训练，2022 验证，2023 测试（时间切分，避免随机泄漏）。
 标签：arr_delay >= 15（仅未取消且到达延误非空）。
@@ -43,7 +43,7 @@ MYSQL_URL = (
 )
 CAT_COLS = ["airline_code", "origin", "dest", "month_s", "day_of_week_s"]
 NUM_COLS = [
-    "dep_hour", "distance", "crs_elapsed_time", "is_weekend", "is_holiday",
+    "recent_count", "recent_rate", "carrier_recent_rate", "dep_hour", "distance", "crs_elapsed_time", "is_weekend", "is_holiday",
     "origin_hour_traffic", "dest_hour_traffic",
     "airline_rate", "origin_rate", "dest_rate", "route_rate", "airline_origin_rate",
     "airline_month_rate", "origin_month_rate", "airline_route_rate", "origin_dow_hour_rate",
@@ -101,6 +101,21 @@ def add_traffic(schedule: DataFrame) -> DataFrame:
         w = Window.partitionBy("fl_date", airport, "dep_hour")
         schedule = schedule.withColumn(f"{airport}_hour_traffic", F.count("*").over(w))
     return schedule
+
+
+def add_recent(schedule):
+    # Offline estimate at scheduled departure. Only use flags already observable
+    # before this minute, including earlier flights that have not yet departed.
+    minute = F.col("dep_hour") * 60 + F.substring("crs_dep_time", 3, 2).cast("int")
+    late = F.when((F.col("cancelled") == 0) & F.col("dep_delay").isNotNull(),
+                  (F.col("dep_delay") >= 15).cast("int"))
+    airport = Window.partitionBy("fl_date", "origin").orderBy(minute).rangeBetween(-195, -16)
+    carrier = Window.partitionBy("fl_date", "origin", "airline_code").orderBy(minute).rangeBetween(-375, -16)
+    def rate(w):
+        return (F.coalesce(F.sum(late).over(w), F.lit(0)) + 0.9) / (F.count(late).over(w) + 5)
+    return (schedule.withColumn("recent_count", F.count(late).over(airport))
+            .withColumn("recent_rate", rate(airport))
+            .withColumn("carrier_recent_rate", rate(carrier)))
 
 
 def set_threshold(model, threshold: float):
@@ -168,6 +183,7 @@ def evaluate(pred: DataFrame) -> dict:
     auc = BinaryClassificationEvaluator(
         labelCol="label", rawPredictionCol="rawPrediction", metricName="areaUnderROC"
     ).evaluate(pred)
+    pr_auc = BinaryClassificationEvaluator(metricName="areaUnderPR").evaluate(pred)
     acc = MulticlassClassificationEvaluator(
         labelCol="label", predictionCol="prediction", metricName="accuracy"
     ).evaluate(pred)
@@ -183,49 +199,35 @@ def evaluate(pred: DataFrame) -> dict:
     cm = {f"{int(r['label'])}->{int(r['prediction'])}": int(r["count"])
           for r in pred.groupBy("label", "prediction").count().collect()}
     positive_f1 = 2 * prec * rec / (prec + rec) if prec + rec else 0.0
-    return {"positive_f1": positive_f1, "auc": auc, "accuracy": acc, "f1": f1, "precision": prec, "recall": rec, "cm": cm}
+    return {"pr_auc": pr_auc, "positive_f1": positive_f1, "auc": auc, "accuracy": acc, "f1": f1, "precision": prec, "recall": rec, "cm": cm}
 
 
-def tune_threshold(model: PipelineModel, val_df: DataFrame, sample_fraction: float = 0.2) -> float:
-    """在验证集上按 F1(label=1) 选择阈值，缓解类别不平衡导致的极低 recall。"""
-    sample = val_df.sample(False, sample_fraction, seed=7) if sample_fraction < 1 else val_df
-    rows = model.transform(sample).select(
-        vector_to_array("probability")[1].alias("p"), "label"
-    ).collect()
-    best_t, best_f1 = 0.5, -1.0
-    for i in range(5, 96):
-        t = i / 100.0
-        tp = fp = fn = 0
-        for r in rows:
-            p = float(r["p"])
-            y = float(r["label"])
-            if p > t:
-                if y == 1.0:
-                    tp += 1
-                else:
-                    fp += 1
-            elif y == 1.0:
-                fn += 1
-        if tp == 0:
-            continue
-        f1 = 2.0 * tp / (2.0 * tp + fp + fn)
-        if f1 > best_f1:
-            best_t, best_f1 = t, f1
-    print(f"threshold tuned: {best_t:.2f} (val F1={best_f1:.4f}, sample={len(rows)})")
-    return best_t
+def tune_threshold(model: PipelineModel, val_df: DataFrame) -> float:
+    scored = model.transform(val_df).select(vector_to_array("probability")[1].alias("p"), "label")
+    bins = scored.groupBy(F.ceil(F.col("p") * 100).alias("bin")).agg(
+        F.sum("label").alias("pos"), F.count("*").alias("n")).collect()
+    positives = sum(r.pos for r in bins)
+    def f1(i):
+        tp = sum(r.pos for r in bins if r.bin > i)
+        count = sum(r.n for r in bins if r.bin > i)
+        return 2 * tp / (positives + count) if positives + count else 0
+    return max(range(5, 96), key=f1) / 100
 
 
 def write_metrics(model_name: str, version: str, val: dict, test: dict,
                   importance: list[dict], threshold: float) -> None:
     conn = mysql_conn()
     cur = conn.cursor()
+    cur.execute("SHOW COLUMNS FROM ads_model_metrics LIKE 'pr_auc'")
+    if not cur.fetchone():
+        cur.execute("ALTER TABLE ads_model_metrics ADD COLUMN pr_auc DOUBLE NULL")
     cur.execute(
         """
         INSERT INTO ads_model_metrics
           (model_name, model_version, auc, val_auc, threshold, accuracy, f1, precision_score, recall_score,
-           confusion_matrix, feature_importance, train_time)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-        ON DUPLICATE KEY UPDATE auc=VALUES(auc), val_auc=VALUES(val_auc), threshold=VALUES(threshold),
+           confusion_matrix, feature_importance, train_time, pr_auc)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON DUPLICATE KEY UPDATE pr_auc=VALUES(pr_auc), auc=VALUES(auc), val_auc=VALUES(val_auc), threshold=VALUES(threshold),
           accuracy=VALUES(accuracy), f1=VALUES(f1), precision_score=VALUES(precision_score),
           recall_score=VALUES(recall_score), confusion_matrix=VALUES(confusion_matrix),
           feature_importance=VALUES(feature_importance), train_time=VALUES(train_time)
@@ -237,7 +239,7 @@ def write_metrics(model_name: str, version: str, val: dict, test: dict,
             float(test["precision"]), float(test["recall"]),
             json.dumps(test["cm"], ensure_ascii=False),
             json.dumps(importance, ensure_ascii=False),
-            dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), float(test["pr_auc"]),
         ),
     )
     conn.commit()
@@ -249,20 +251,35 @@ def write_metrics(model_name: str, version: str, val: dict, test: dict,
 
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--feature-path", help="Create a reusable Parquet feature snapshot")
+    ap.add_argument("--reuse-features", action="store_true")
+    ap.add_argument("--min-val-auc", type=float, default=0.0, help="Minimum validation AUC to publish")
     ap.add_argument("--models", default="lr,rf,gbt")
-    ap.add_argument("--tree-sample", type=float, default=0.4)
+    ap.add_argument("--tree-sample", type=float, default=1.0)
     ap.add_argument("--top-predictions", type=int, default=5000)
     args = ap.parse_args()
     wanted = [m.strip().lower() for m in args.models.split(",") if m.strip()]
 
     spark = SparkSession.builder.appName("train_model").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
+    if args.reuse_features:
+        base = spark.read.parquet(args.feature_path)
+    else:
+        base = build_features(spark)
+        if args.feature_path:
+            base.write.parquet(args.feature_path)
+            base = spark.read.parquet(args.feature_path)
+    train_and_publish(spark, base, args, wanted)
+    spark.stop()
+
+
+def build_features(spark):
     schedule = spark.read.parquet(DWD).select(
         "fl_date", "airline_code", "fl_number", "origin", "dest", "crs_dep_time", "dep_hour",
         "month", "day_of_week", "distance", "crs_elapsed_time", "cancelled", "dep_delay", "arr_delay",
     )
     base = (
-        add_traffic(schedule)
+        add_recent(add_traffic(schedule))
         .filter((F.col("cancelled") == 0) & F.col("arr_delay").isNotNull())
         .filter(F.col("distance").isNotNull())
         .withColumn("label", (F.col("arr_delay") >= 15).cast("double"))
@@ -274,8 +291,8 @@ def main() -> None:
     try:
         weather = (
             spark.read.parquet(WEATHER_PATH)
-            # Prior local day avoids same-hour observations and cross-zone lookahead.
-            .withColumn("fl_date", F.date_add(F.to_date("fl_date"), 1))
+            .withColumn("fl_date", F.to_date("fl_date"))
+            .dropDuplicates(["origin", "fl_date", "dep_hour"])
             .withColumn(
                 "weather_cat",
                 F.when(F.col("flight_category") == "VFR", 3)
@@ -286,14 +303,15 @@ def main() -> None:
             )
         )
         w_origin = weather.select(
-            "origin", "fl_date", "dep_hour",
+            "origin", F.date_add("fl_date", F.when(F.col("dep_hour") == 23, 1).otherwise(0)).alias("fl_date"),
+            ((F.col("dep_hour") + 1) % 24).alias("dep_hour"),
             F.col("visib").alias("weather_visib"),
             F.col("wind").alias("weather_wind"),
             F.col("precip").alias("weather_precip"),
             "weather_cat",
         )
         w_dest = weather.select(
-            F.col("origin").alias("dest"), "fl_date", "dep_hour",
+            F.col("origin").alias("dest"), F.date_add("fl_date", 1).alias("fl_date"), "dep_hour",
             F.col("visib").alias("dest_visib"),
             F.col("wind").alias("dest_wind"),
             F.col("precip").alias("dest_precip"),
@@ -332,6 +350,10 @@ def main() -> None:
     base = base.join(hourly, ["origin", "fl_date", "dep_hour"], "left")
     base = base.fillna({"origin_prev_dep_delay": 0.0})
     base = add_rates(base.drop("cancelled", "arr_delay", "dep_delay", "month"))
+    return base
+
+
+def train_and_publish(spark, base, args, wanted):
     base = base.persist(StorageLevel.MEMORY_AND_DISK)
     base.count()
     train = base.filter(F.col("fl_date") < "2022-01-01")
@@ -343,21 +365,23 @@ def main() -> None:
     print(f"tree_train={tree_train.count()} (sample={args.tree_sample})")
 
     prep = build_prep_stages()
+    # Trees use historical rate encodings in place of sparse dummy columns.
+    tree_prep = [VectorAssembler(inputCols=NUM_COLS, outputCol="features")]
     pipelines = {
         "lr": Pipeline(stages=prep + [
             StandardScaler(inputCol="features", outputCol="scaled", withMean=False, withStd=True),
             LogisticRegression(featuresCol="scaled", labelCol="label", maxIter=50, regParam=0.01),
         ]),
-        "rf": Pipeline(stages=prep + [
+        "rf": Pipeline(stages=tree_prep + [
             RandomForestClassifier(labelCol="label", featuresCol="features", numTrees=50,
-                                   maxDepth=7, maxBins=64, subsamplingRate=0.8, seed=42),
+                                   maxDepth=7, maxBins=32, subsamplingRate=1.0, seed=42),
         ]),
-        "gbt": Pipeline(stages=prep + [
+        "gbt": Pipeline(stages=tree_prep + [
             GBTClassifier(labelCol="label", featuresCol="features", maxIter=40,
-                          maxDepth=5, stepSize=0.1, maxBins=64, seed=42),
+                          maxDepth=5, stepSize=0.1, maxBins=32, seed=42),
         ]),
     }
-    ts = dt.datetime.now().strftime("%Y%m%d%H%M")
+    ts = dt.datetime.now().strftime("%Y%m%d%H%M%S")
     results = {}
     for name in wanted:
         if name not in pipelines:
@@ -369,12 +393,14 @@ def main() -> None:
         threshold = tune_threshold(model, val)
         final = model.stages[-1]
         set_threshold(final, threshold)
-        val_pred = model.transform(val).cache()
-        test_pred = model.transform(test).cache()
+        val_pred = model.transform(val).select("label", "rawPrediction", "prediction").cache()
+        test_pred = model.transform(test).select("label", "rawPrediction", "prediction", "probability",
+            "fl_date", "airline_code", "fl_number", "origin", "dest", "crs_dep_time").cache()
         val_metrics = evaluate(val_pred)
         test_metrics = evaluate(test_pred)
-        version = f"{name}-v2-{ts}"
+        version = f"{name}-v2.1-{ts}"
         importance = top_importance(model)
+        print("evaluation", json.dumps(dict(version=version, threshold=threshold, val=val_metrics, test=test_metrics)), flush=True)
         write_metrics(name, version, val_metrics, test_metrics, importance, threshold)
         results[name] = {
             "model": model, "version": version, "val": val_metrics, "test": test_metrics,
@@ -388,7 +414,10 @@ def main() -> None:
         if k != best_name:
             v["test_pred"].unpersist()
     print(f"best model by val AUC: {best_name} ({best['val']['auc']:.4f})")
-    best["model"].write().overwrite().save(f"{MODEL_ROOT}/{best['version']}")
+    if best["val"]["auc"] < args.min_val_auc:
+        print("Validation gate not met, keeping the previous publication")
+        return
+    best["model"].write().save(f"{MODEL_ROOT}/{best['version']}")
 
     pred = (
         best["test_pred"]
@@ -398,26 +427,32 @@ def main() -> None:
         .select("fl_date", "airline_code", "fl_number", "origin", "dest", "crs_dep_time",
                 "predict_score", "predict_label", "model_version")
     )
-    pred.write.mode("overwrite").option("compression", "snappy").parquet(
+    pred.write.mode("errorifexists").option("compression", "snappy").parquet(
         f"{PRED_ROOT}/{best['version']}"
     )
     top = pred.orderBy(F.desc("predict_score")).limit(args.top_predictions)
-    (
-        top.write.format("jdbc")
-        .option("url", MYSQL_URL)
-        .option("dbtable", "ads_predictions")
-        .option("user", os.environ.get("MYSQL_FLIGHT_USER", "flight"))
-        .option("password", os.environ["MYSQL_FLIGHT_PASSWORD"])
-        .option("driver", "com.mysql.cj.jdbc.Driver")
-        .option("batchsize", "1000")
-        .option("truncate", "true")
-        .mode("overwrite")
-        .save()
-    )
+    rows = [tuple(row) for row in top.collect()]
+    if not rows:
+        raise ValueError("empty prediction set")
+    conn = mysql_conn()
+    try:
+        cur = conn.cursor()
+        stage = f"ads_predictions_stage_{ts}"
+        cur.execute(f"CREATE TABLE {stage} LIKE ads_predictions")
+        cur.executemany(f"INSERT INTO {stage} (fl_date,airline_code,fl_number,origin,dest,"
+                        "crs_dep_time,predict_score,predict_label,model_version) VALUES "
+                        "(%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows)
+        cur.execute(f"SELECT COUNT(*) FROM {stage} WHERE model_version=%s AND predict_score BETWEEN 0 AND 1",
+                    (best["version"],))
+        if cur.fetchone()[0] != len(rows):
+            raise ValueError("invalid staging table")
+        conn.commit()
+        cur.execute(f"RENAME TABLE ads_predictions TO ads_predictions_backup_{ts}, {stage} TO ads_predictions")
+    finally:
+        conn.close()
     print(f"predictions written: top={args.top_predictions} model={best['version']}")
     print("feature importance top:", json.dumps(best["importance"], ensure_ascii=False))
     base.unpersist()
-    spark.stop()
 
 
 if __name__ == "__main__":

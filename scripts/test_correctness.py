@@ -130,6 +130,17 @@ class SparkTests(unittest.TestCase):
             self.assertGreater(out[3][name], .18)
             self.assertEqual(out[3][name], out[4][name])
 
+    def test_recent_flags(self):
+        from spark.batch.train_preflight import recent_departures
+        rows = [("2023-01-01", "ABC", "AA", int(t[:2]), t, delay, cancel)
+                for t, delay, cancel in [("0700", 80., 0), ("0830", 0., 0), ("0900", 60., 1),
+                                         ("0915", 99., 0), ("0944", 15., 0), ("1000", 5., 0)]]
+        df = self.spark.createDataFrame(rows, "fl_date origin airline_code dep_hour crs_dep_time dep_delay cancelled".split())
+        result = recent_departures(model.add_recent(df)).filter("crs_dep_time='1000'").first()
+        self.assertEqual((result.count_120, result.late_120), (1, 1))
+        self.assertEqual((result.count_30, result.late_30), (2, 1))
+        self.assertEqual(result.recent_count, 4)
+
     def test_models(self):
         df = self.spark.createDataFrame([(Vectors.dense([i % 2]), float(i % 3 == 0))
                                          for i in range(60)], ["features", "label"])
