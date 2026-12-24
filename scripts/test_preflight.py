@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from collector.flight_replay import departure_index, recent_counts, load_rows, replay
+from collector.flight_replay import plan_weather, departure_index, recent_counts, load_rows, replay
 from spark.batch.select_preflight import evaluate, tune
 import numpy as np
 from spark.streaming.preflight import DEFAULT_MODEL, apply, connect, features, probability
@@ -73,6 +73,38 @@ class PreflightTests(unittest.TestCase):
         self.df.loc[0, "DEP_DELAY"] = "120"
         self.assertEqual(recent_counts(departure_index(self.df), row,
                                       row.source_dt + dt.timedelta(minutes=16))["late"], 1)
+
+    def test_weather_trend_crosses_midnight(self):
+        obs = dt.datetime(2023, 1, 2, 0)
+        weather = {("JFK", "2023-01-01", 22): dict(wind=4., precip=.5),
+                   ("JFK", "2023-01-01", 23): dict(wind=5., precip=1.),
+                   ("JFK", "2023-01-02", 0): dict(wind=7., precip=2.),
+                   ("JFK", "2023-01-02", 1): dict(wind=99., precip=99.)}
+        result = plan_weather(weather, "JFK", obs)
+        self.assertEqual((result["rain_3h"], result["wind_change"]), (3.5, 3.))
+        self.assertIsNone(plan_weather(weather, "UNKNOWN", obs))
+
+    def test_dynamic_windows(self):
+        self.df.loc[0, "DEP_DELAY"] = "120"
+        row = self.df.iloc[0]
+        index = departure_index(self.df)
+        for minutes in (15, 16, 45, 46, 60, 61, 75, 76, 240, 241, 375, 376):
+            recent = recent_counts(index, row, row.source_dt + dt.timedelta(minutes=minutes), dynamic=True)
+            for size in (30, 60, 360):
+                self.assertEqual(recent[str(size)], [int(15 < minutes <= size + 15)] * 2)
+            self.assertEqual(recent["severe"], [int(60 < minutes <= 240)] * 2)
+        plan = self.play()[0]
+        plan["recent"]["severe"] = [1, 2]
+        with self.assertRaises(ValueError):
+            features(plan)
+
+    def test_gate(self):
+        from spark.batch.fit_dynamic import improves
+        base = dict(roc_auc=.65, positive_f1=.4, recall=.65)
+        good = dict(roc_auc=.66, positive_f1=.41, recall=.60)
+        self.assertTrue(improves(good, base))
+        for change in (dict(recall=.59), dict(positive_f1=.4), dict(roc_auc=.65)):
+            self.assertFalse(improves(dict(good, **change), base))
 
     def test_version_and_fallback(self):
         self.assertEqual(self.model["schema"], 2)

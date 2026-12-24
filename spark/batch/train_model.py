@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from contextlib import closing
 import json
 import os
 
@@ -43,6 +44,7 @@ MYSQL_URL = (
 )
 CAT_COLS = ["airline_code", "origin", "dest", "month_s", "day_of_week_s"]
 NUM_COLS = [
+    "rate_30", "rate_60", "rate_360", "rate_trend", "severe_rate",
     "recent_count", "recent_rate", "carrier_recent_rate", "dep_hour", "distance", "crs_elapsed_time", "is_weekend", "is_holiday",
     "origin_hour_traffic", "dest_hour_traffic",
     "airline_rate", "origin_rate", "dest_rate", "route_rate", "airline_origin_rate",
@@ -113,7 +115,17 @@ def add_recent(schedule):
     carrier = Window.partitionBy("fl_date", "origin", "airline_code").orderBy(minute).rangeBetween(-375, -16)
     def rate(w):
         return (F.coalesce(F.sum(late).over(w), F.lit(0)) + 0.9) / (F.count(late).over(w) + 5)
-    return (schedule.withColumn("recent_count", F.count(late).over(airport))
+    by_origin = Window.partitionBy("fl_date", "origin").orderBy(minute)
+    # A 60-minute delay flag is only known once the full hour has passed.
+    severe = F.when(late.isNotNull(), (F.col("dep_delay") >= 60).cast("int"))
+    known = by_origin.rangeBetween(-240, -61)
+    return (schedule.withColumn("rate_30", rate(by_origin.rangeBetween(-45, -16)))
+            .withColumn("rate_60", rate(by_origin.rangeBetween(-75, -16)))
+            .withColumn("rate_360", rate(by_origin.rangeBetween(-375, -16)))
+            .withColumn("rate_trend", F.col("rate_60") - F.col("rate_360"))
+            .withColumn("severe_rate", (F.coalesce(F.sum(severe).over(known), F.lit(0)) + 0.25)
+                        / (F.count(severe).over(known) + 5))
+            .withColumn("recent_count", F.count(late).over(airport))
             .withColumn("recent_rate", rate(airport))
             .withColumn("carrier_recent_rate", rate(carrier)))
 
@@ -398,7 +410,7 @@ def train_and_publish(spark, base, args, wanted):
             "fl_date", "airline_code", "fl_number", "origin", "dest", "crs_dep_time").cache()
         val_metrics = evaluate(val_pred)
         test_metrics = evaluate(test_pred)
-        version = f"{name}-v2.1-{ts}"
+        version = f"{name}-v2.2-{ts}"
         importance = top_importance(model)
         print("evaluation", json.dumps(dict(version=version, threshold=threshold, val=val_metrics, test=test_metrics)), flush=True)
         write_metrics(name, version, val_metrics, test_metrics, importance, threshold)
@@ -414,7 +426,12 @@ def train_and_publish(spark, base, args, wanted):
         if k != best_name:
             v["test_pred"].unpersist()
     print(f"best model by val AUC: {best_name} ({best['val']['auc']:.4f})")
-    if best["val"]["auc"] < args.min_val_auc:
+    with closing(mysql_conn()) as conn, closing(conn.cursor()) as cur:
+        cur.execute("SELECT MAX(m.val_auc) FROM ads_predictions p "
+                    "JOIN ads_model_metrics m ON p.model_version=m.model_version")
+        published = cur.fetchone()[0]
+    floor = max(args.min_val_auc, published or 0.)
+    if not best["val"]["auc"] > floor:
         print("Validation gate not met, keeping the previous publication")
         return
     best["model"].write().save(f"{MODEL_ROOT}/{best['version']}")

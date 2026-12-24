@@ -133,14 +133,15 @@ def history(df, path):
         return {}
     days = ds.field("fl_date")
     table = ds.dataset(files, format="parquet")
-    columns = [c for c in ["origin", "fl_date", "dep_hour", "visib", "wind", "precip", "flight_category"] if c in table.schema.names]
+    columns = [c for c in ["origin", "fl_date", "dep_hour", "visib", "wind", "precip", "flight_category", "temp"] if c in table.schema.names]
     table = table.to_table(
         columns=columns,
-        filter=(days >= (df.source_dt.min() - dt.timedelta(hours=3)).date().isoformat()) & (days <= df.FL_DATE.max()))
+        filter=(days >= (df.source_dt.min() - dt.timedelta(hours=5)).date().isoformat()) & (days <= df.FL_DATE.max()))
     result = {}
     for r in table.to_pylist():
         key = (r["origin"], r["fl_date"], r["dep_hour"])
         result[key] = {"visib": num(r["visib"], None), "wind": num(r["wind"], None),
+                       "temp": num(r.get("temp"), None),
                        "precip": num(r.get("precip"), None), "flight_category": r["flight_category"]}
     return result
 
@@ -169,23 +170,45 @@ def timeline(df, predict):
 
 def departure_index(df):
     """Prefix counts for prior flights, scoped to local day and origin, sorted by schedule."""
-    index = defaultdict(lambda: ([], [0]))
+    index = defaultdict(lambda: ([], [0], [0]))
     for row in df.itertuples():
         delay = num(row.DEP_DELAY, None)
         if num(row.CANCELLED) or delay is None:
             continue
-        times, late = index[(row.FL_DATE, row.ORIGIN)]
+        times, late, severe = index[(row.FL_DATE, row.ORIGIN)]
         times.append(row.source_dt)
         late.append(late[-1] + int(delay >= 15))
+        severe.append(severe[-1] + int(delay >= 60))
     return index
 
 
-def recent_counts(index, row, when):
+def recent_counts(index, row, when, dynamic=False):
     # Only include flights whose 15-minute delay status is already observable.
-    times, late = index[(row.FL_DATE, row.ORIGIN)]
+    times, late, severe = index[(row.FL_DATE, row.ORIGIN)]
     start = bisect_left(times, when - dt.timedelta(minutes=195))
     end = bisect_left(times, when - dt.timedelta(minutes=15))
-    return {"count": end - start, "late": late[end] - late[start]}
+    result = {"count": end - start, "late": late[end] - late[start]}
+    if dynamic:
+        for size in (30, 60, 360):
+            first = bisect_left(times, when - dt.timedelta(minutes=size + 15))
+            result[str(size)] = [end - first, late[end] - late[first]]
+        first = bisect_left(times, when - dt.timedelta(minutes=240))
+        last = bisect_left(times, when - dt.timedelta(minutes=60))
+        result["severe"] = [last - first, severe[last] - severe[first]]
+    return result
+
+
+def plan_weather(weather, origin, obs):
+    def lookup(hour):
+        return weather.get((origin, hour.date().isoformat(), hour.hour))
+
+    current = lookup(obs)
+    if not current:
+        return None
+    previous = [lookup(obs - dt.timedelta(hours=h)) or {} for h in (1, 2)]
+    rain = sum(hour.get("precip") or 0. for hour in [current, *previous])
+    wind, old = current.get("wind"), previous[-1].get("wind")
+    return dict(current, rain_3h=rain, wind_change=wind - old if None not in (wind, old) else 0.)
 
 
 def forecast_event(row, when, kind, lead, weather, speedup):
@@ -195,7 +218,7 @@ def forecast_event(row, when, kind, lead, weather, speedup):
         return dict(event_type=kind, event_id=row.event_id, source_time=when.isoformat(),
                     event_time=iso_z(now), scheduled_time=row.source_dt.isoformat(),
                     lead=lead, speedup=speedup, weather_at=obs.isoformat(),
-                    weather=weather.get((row.ORIGIN, obs.date().isoformat(), obs.hour)),
+                    weather=plan_weather(weather, row.ORIGIN, obs),
                     flight=dict(airline=row.AIRLINE_CODE, fl_number=int(num(row.FL_NUMBER)),
                                 origin=row.ORIGIN, dest=row.DEST, distance=num(row.DISTANCE),
                                 scheduled=int(row.scheduled), crs_elapsed_time=num(row.CRS_ELAPSED_TIME)))
@@ -257,9 +280,10 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
                              else build_event(row, dt.datetime.now(dt.timezone.utc)))
                     event.update(run_id=state["run_id"], seq=i + 1)
                     if kind == "flight_plan":
-                        event["recent"] = recent_counts(departures, row, src)
+                        event["recent"] = recent_counts(departures, row, src, dynamic=True)
                     if kind == "flight_status":
-                        event["weather"] = weather.get((row.ORIGIN, row.FL_DATE, src.hour))
+                        current = weather.get((row.ORIGIN, row.FL_DATE, src.hour))
+                        event["weather"] = {k: v for k, v in current.items() if k != "temp"} if current else None
                     fh.write(json.dumps(event, allow_nan=False) + "\n")
                     fh.flush()
                     state.update(cursor=position + 1, last_source_time=event["source_time"],

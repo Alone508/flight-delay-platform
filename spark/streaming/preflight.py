@@ -9,7 +9,7 @@ from pathlib import Path
 import mysql.connector
 from kafka import KafkaConsumer
 
-DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/preflight-v2.json"
+DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/preflight-v3.1.json"
 
 
 def utc(text):
@@ -35,7 +35,19 @@ def features(event):
     count, late = recent.get("count", 0), recent.get("late", 0)
     if not 0 <= late <= count:
         raise ValueError("invalid observed departure counts")
-    return dict(lead=lead, recent_count=count, recent_rate=(late + 0.9) / (count + 5),
+    dynamic = {}
+    for key in ("30", "60", "360", "severe"):
+        n, delayed = recent.get(key, (0, 0))
+        if not 0 <= delayed <= n:
+            raise ValueError("invalid window counts")
+        if key == "severe":
+            dynamic["severe_rate"] = (delayed + .25) / (n + 5)
+        else:
+            dynamic["rate_" + key] = (delayed + .9) / (n + 5)
+    dynamic["rate_trend"] = dynamic["rate_60"] - dynamic["rate_360"]
+    return dict(**dynamic, temp=weather["temp"] if weather.get("temp") is not None else -99.,
+                rain_3h=weather.get("rain_3h") or 0., wind_change=weather.get("wind_change") or 0.,
+                lead=lead, recent_count=count, recent_rate=(late + 0.9) / (count + 5),
                 clock=scheduled.hour, dow=scheduled.weekday(), season=scheduled.month,
                 airline=f["airline"], origin=f["origin"], dest=f["dest"],
                 hour=str(scheduled.hour), weekday=str(scheduled.weekday()), month=str(scheduled.month),
@@ -54,6 +66,13 @@ def tree_value(node, x):
 def probability(model, x):
     if model.get("schema") == 2:
         return probability(model["horizons"][str(x["lead"])], x)
+    if model.get("kind") == "lightgbm":
+        row = dict(x, route=x["origin"] + "/" + x["dest"],
+                   carrier_origin=x["airline"] + "/" + x["origin"])
+        for name, rates in model["history"].items():
+            row[name + "_rate"] = rates.get(row[name], .18)
+        margin = sum(tree_value(tree, row) for tree in model["trees"])
+        return 1 / (1 + math.exp(-max(-700., min(700., margin))))
     if "ensemble" in model:
         return sum(part["weight"] * probability(part["model"], x) for part in model["ensemble"])
     if "trees" in model:
