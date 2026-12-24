@@ -80,8 +80,8 @@ scripts/run-batch.sh        # DWD -> ADS -> 航班索引 -> 模型训练
 - `spark/batch/clean_dwd.py`：ODS CSV → DWD Parquet（`/flight/dwd/flight/dt=YYYYMMDD`），2,999,864 行。
 - `spark/batch/ads_stats.py`：航司/机场准点率、五类延误原因、航线、热力图 → MySQL + HDFS DWS。
 - `spark/batch/ads_flight_list.py`：回放窗口 2019-01 的航班索引 → `ads_flight_list`（前端分页，与 HBase 明细对齐）。
-- `spark/batch/train_model.py`：时间切分 2019-2021 训练 / 2022 验证 / 2023 测试；LR/RF/GBT；目标编码只用训练集；天气与拥堵特征；验证集按 F1 调阈值；指标写 `ads_model_metrics`，Top 5000 风险航班写 `ads_predictions`。全量 GBT 测试 ROC-AUC **0.6849**。
-- 在线预警默认使用 preflight-v3.2，提前 120 / 30 分钟分别评分。重训命令、性能对比和回滚见[第五阶段训练报告](docs/第五阶段训练报告.md)。校准和分级策略见[第六阶段预警报告](docs/第六阶段预警报告.md)。
+- `spark/batch/train_model.py`：时间切分 2019-2021 训练 / 2022 验证 / 2023 测试；LR/RF/GBT；目标编码只用训练集；天气与拥堵特征；验证集按 F1 调阈值；指标写 `ads_model_metrics`，Top 5000 风险航班写 `ads_predictions`。全量 GBT 测试 ROC-AUC **0.7735**。
+- 在线预警默认使用 preflight-v4，提前 120 / 30 分钟分别评分。需要先[准备 BTS 传播特征](docs/第七阶段训练报告.md)，缺少时自动回退到 preflight-v3.2。重训命令、性能对比和回滚见[第五阶段训练报告](docs/第五阶段训练报告.md)。校准和分级策略见[第六阶段预警报告](docs/第六阶段预警报告.md)。
 - **完整训练报告**：[docs/训练报告.md](docs/训练报告.md)（数据、特征、超参数、各版本指标、混淆矩阵、特征重要性、局限与优化方向）。
 
 ## 目录

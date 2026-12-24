@@ -229,13 +229,39 @@ def forecast_event(row, when, kind, lead, weather, speedup):
     return event
 
 
-def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=False, predict=False):
+def rotation_history(df, root):
+    """Load only requested month partitions. A missing month uses the v3.2 scorer."""
+    result = {}
+    start, end = df.source_dt.min().normalize(), df.source_dt.max().normalize()
+    for month in pd.period_range(start, end, freq="M"):
+        for lead in (120, 30):
+            path = root / str(lead) / f"{month}.parquet"
+            if not path.exists():
+                continue
+            rows = pd.read_parquet(path, filters=[("fl_date", ">=", start), ("fl_date", "<=", end)])
+            for row in rows.to_dict("records"):
+                key = (lead, row.pop("fl_date").date().isoformat(), row.pop("airline"), row.pop("fl_number"),
+                       row.pop("origin"), row.pop("dest"), row.pop("crs_dep_time"))
+                result[key] = row
+    return result
+
+
+def attach_rotation(event, row, rotations):
+    key = (event["lead"], row.FL_DATE, row.AIRLINE_CODE, event["flight"]["fl_number"],
+           row.ORIGIN, row.DEST, row.crs_dep_time)
+    if key in rotations:
+        event["rotation"] = dict(rotations[key], as_of=event["source_time"])
+
+
+def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=False, predict=False,
+           rotation_dir=None):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     offset_path.parent.mkdir(parents=True, exist_ok=True)
     weather = weather or {}
     if predict:
         if df.source_dt.min().year < 2023:
             raise ValueError("预测模式需使用 2023 年起的留出数据")
+        rotations = rotation_history(df, rotation_dir) if rotation_dir else {}
         departures = departure_index(df)
         df = df.assign(scheduled=df.groupby(["ORIGIN", df.source_dt.dt.floor("h")])["event_id"].transform("size"))
     items = timeline(df, predict)
@@ -253,6 +279,12 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
             raise SystemExit("偏移文件损坏，请检查后使用 --reset")
         digest = hashlib.sha256(pd.util.hash_pandas_object(df, index=False).values.tobytes()).hexdigest()
         signature = [str(df.source_dt.min()), str(df.source_dt.max()), len(df), str(out_path.resolve()), digest]
+        if predict and rotations:
+            # Do not silently resume against different historical inputs.
+            snapshot = hashlib.sha256()
+            for key, values in sorted(rotations.items()):
+                snapshot.update(json.dumps([key, values], sort_keys=True, allow_nan=False).encode())
+            signature.append(snapshot.hexdigest())
         if state and (state["range"] != signature or state.get("predict", False) != predict):
             raise SystemExit("回放范围变化，请使用 --reset")
         while True:
@@ -280,6 +312,7 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
                              else build_event(row, dt.datetime.now(dt.timezone.utc)))
                     event.update(run_id=state["run_id"], seq=i + 1)
                     if kind == "flight_plan":
+                        attach_rotation(event, row, rotations)
                         event["recent"] = recent_counts(departures, row, src, dynamic=True)
                     if kind == "flight_status":
                         current = weather.get((row.ORIGIN, row.FL_DATE, src.hour))
@@ -323,6 +356,7 @@ def main() -> int:
     ap.add_argument("--reset", action="store_true")
     ap.add_argument("--output", default=DEFAULT_OUT)
     ap.add_argument("--offset-file", default=DEFAULT_OFFSET)
+    ap.add_argument("--rotation-dir", type=Path, default=PROJECT_DIR / "data/rotation/features")
     ap.add_argument("--weather-dir", type=Path, default=PROJECT_DIR / "data/weather/parts")
     args = ap.parse_args()
 
@@ -330,7 +364,7 @@ def main() -> int:
         ap.error("倍速和条数必须为正数")
     df = load_rows(Path(args.csv), args.start_date, args.end_date)
     replay(df, Path(args.output), Path(args.offset_file), args.speedup, args.limit, args.loop,
-           history(df, args.weather_dir), args.reset, args.predict)
+           history(df, args.weather_dir), args.reset, args.predict, args.rotation_dir)
     return 0
 
 

@@ -16,6 +16,8 @@ import datetime as dt
 from contextlib import closing
 import json
 import os
+import sys
+from pathlib import Path
 
 import mysql.connector
 from pyspark import StorageLevel
@@ -138,7 +140,7 @@ def set_threshold(model, threshold: float):
         model.setThresholds([1.0 - threshold, threshold])
 
 
-def build_prep_stages() -> list:
+def build_prep_stages(numeric=NUM_COLS) -> list:
     stages = []
     for c in CAT_COLS:
         stages.append(StringIndexer(inputCol=c, outputCol=c + "_idx", handleInvalid="keep"))
@@ -146,7 +148,7 @@ def build_prep_stages() -> list:
         stages.append(OneHotEncoder(inputCol=c + "_idx", outputCol=c + "_oh", handleInvalid="keep"))
     stages.append(
         VectorAssembler(
-            inputCols=[c + "_oh" for c in CAT_COLS] + NUM_COLS,
+            inputCols=[c + "_oh" for c in CAT_COLS] + numeric,
             outputCol="features",
             handleInvalid="keep",
         )
@@ -154,7 +156,7 @@ def build_prep_stages() -> list:
     return stages
 
 
-def feature_names(model: PipelineModel, n_features: int) -> list[str]:
+def feature_names(model: PipelineModel, n_features: int, numeric=NUM_COLS) -> list[str]:
     idx_labels: dict[str, list] = {}
     names: list[str] = []
     for stage in model.stages:
@@ -172,13 +174,13 @@ def feature_names(model: PipelineModel, n_features: int) -> list[str]:
             for i in range(max(0, n_dims)):
                 lab = labels[i] if i < len(labels) else "__invalid__"
                 names.append(f"{cat}={lab}")
-    names.extend(NUM_COLS)
+    names.extend(numeric)
     if len(names) != n_features:
         names = [f"f{i}" for i in range(n_features)]
     return names
 
 
-def top_importance(model: PipelineModel) -> list[dict]:
+def top_importance(model: PipelineModel, numeric=NUM_COLS) -> list[dict]:
     final = model.stages[-1]
     if hasattr(final, "featureImportances"):
         vals = list(final.featureImportances.toArray())
@@ -186,7 +188,7 @@ def top_importance(model: PipelineModel) -> list[dict]:
         vals = list(abs(float(x)) for x in final.coefficients.toArray())
     else:
         return []
-    names = feature_names(model, len(vals))
+    names = feature_names(model, len(vals), numeric)
     pairs = sorted(zip(names, vals), key=lambda kv: kv[1], reverse=True)[:15]
     return [{"feature": k, "importance": round(float(v), 6)} for k, v in pairs]
 
@@ -264,6 +266,7 @@ def write_metrics(model_name: str, version: str, val: dict, test: dict,
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--feature-path", help="Create a reusable Parquet feature snapshot")
+    ap.add_argument("--rotation-path", help="BTS as-of features at departure (lead 0)")
     ap.add_argument("--reuse-features", action="store_true")
     ap.add_argument("--min-val-auc", type=float, default=0.0, help="Minimum validation AUC to publish")
     ap.add_argument("--models", default="lr,rf,gbt")
@@ -281,7 +284,18 @@ def main() -> None:
         if args.feature_path:
             base.write.parquet(args.feature_path)
             base = spark.read.parquet(args.feature_path)
-    train_and_publish(spark, base, args, wanted)
+    numeric = NUM_COLS
+    if args.rotation_path:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from spark.streaming.preflight import ROTATION
+        numeric = NUM_COLS + ROTATION
+        keys = ["fl_date", "airline_code", "fl_number", "origin", "dest", "crs_dep_time"]
+        rotation = (spark.read.parquet(args.rotation_path).withColumnRenamed("airline", "airline_code")
+                    .withColumn("fl_date", F.to_date("fl_date")).select(*keys, *ROTATION))
+        if rotation.groupBy(*keys).count().where("count > 1").take(1):
+            raise ValueError("duplicate BTS flight keys")
+        base = base.join(rotation, keys, "left")
+    train_and_publish(spark, base, args, wanted, numeric)
     spark.stop()
 
 
@@ -365,8 +379,10 @@ def build_features(spark):
     return base
 
 
-def train_and_publish(spark, base, args, wanted):
+def train_and_publish(spark, base, args, wanted, numeric=NUM_COLS):
     base = base.persist(StorageLevel.MEMORY_AND_DISK)
+    if args.rotation_path and base.where("fleet_volume IS NULL").take(1):
+        raise ValueError("incomplete BTS coverage")
     base.count()
     train = base.filter(F.col("fl_date") < "2022-01-01")
     val = base.filter((F.col("fl_date") >= "2022-01-01") & (F.col("fl_date") < "2023-01-01"))
@@ -376,9 +392,9 @@ def train_and_publish(spark, base, args, wanted):
     tree_train = train.sample(False, args.tree_sample, seed=42).cache() if args.tree_sample < 1 else train
     print(f"tree_train={tree_train.count()} (sample={args.tree_sample})")
 
-    prep = build_prep_stages()
+    prep = build_prep_stages(numeric)
     # Trees use historical rate encodings in place of sparse dummy columns.
-    tree_prep = [VectorAssembler(inputCols=NUM_COLS, outputCol="features")]
+    tree_prep = [VectorAssembler(inputCols=numeric, outputCol="features")]
     pipelines = {
         "lr": Pipeline(stages=prep + [
             StandardScaler(inputCol="features", outputCol="scaled", withMean=False, withStd=True),
@@ -410,8 +426,8 @@ def train_and_publish(spark, base, args, wanted):
             "fl_date", "airline_code", "fl_number", "origin", "dest", "crs_dep_time").cache()
         val_metrics = evaluate(val_pred)
         test_metrics = evaluate(test_pred)
-        version = f"{name}-v2.2-{ts}"
-        importance = top_importance(model)
+        version = f"{name}-v{'2.3' if args.rotation_path else '2.2'}-{ts}"
+        importance = top_importance(model, numeric)
         print("evaluation", json.dumps(dict(version=version, threshold=threshold, val=val_metrics, test=test_metrics)), flush=True)
         write_metrics(name, version, val_metrics, test_metrics, importance, threshold)
         results[name] = {

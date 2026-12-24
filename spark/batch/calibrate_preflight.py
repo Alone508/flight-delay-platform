@@ -16,27 +16,31 @@ else:
 KEY = ["fl_date", "airline", "fl_number", "origin", "dest", "crs_dep_time"]
 
 
+def tree_scores(part, df):
+    cols = {k: df[k].to_numpy() for k in ALL}
+    margin = np.zeros(len(df))
+
+    def visit(node, ix):
+        if isinstance(node, list):
+            key, cut, left, right = node
+            low = cols[key][ix] <= cut
+            visit(left, ix[low])
+            visit(right, ix[~low])
+        else:
+            margin[ix] += node
+
+    for tree in part["trees"]:
+        visit(tree, np.arange(len(df)))
+    return expit(margin)
+
+
 def paired(root, model):
     frames = []
     for lead, col in [("120", "early"), ("30", "late")]:
         part = model["horizons"][lead]
         df = pq.read_table(root / "dynamic" / ("lead=" + lead),
                            filters=[("fl_date", ">=", dt.date(2022, 1, 1))]).to_pandas(date_as_object=False)
-        cols = {k: df[k].to_numpy() for k in ALL}
-        margin = np.zeros(len(df))
-
-        def visit(node, ix):
-            if isinstance(node, list):
-                key, cut, left, right = node
-                low = cols[key][ix] <= cut
-                visit(left, ix[low])
-                visit(right, ix[~low])
-            else:
-                margin[ix] += node
-
-        for tree in part["trees"]:
-            visit(tree, np.arange(len(df)))
-        df[col] = expit(margin)
+        df[col] = tree_scores(part, df)
         check(part, df, df[col].to_numpy())
         frames.append(df[KEY + ["label", col]])
     data = frames[0].merge(frames[1], on=KEY + ["label"], validate="one_to_one")
@@ -88,6 +92,18 @@ def metrics(y, p, cut):
                 ece=float(np.abs(np.bincount(bins, weights=y-p)).sum()/len(y)))
 
 
+def balanced_cut(y, p, before):
+    # Balance relative reductions in false alarms and misses, keeping the recall floor.
+    order = np.argsort(p)
+    cuts = np.arange(1501, 4000) / 10000
+    idx = np.searchsorted(p[order], cuts, side="right")
+    fn = np.r_[0., np.cumsum(y[order])][idx]
+    fp = len(y) - idx - (y.sum()-fn)
+    gain = np.minimum(1-fn/before["fn"], 1-fp/before["fp"])
+    gain[fn > .4*y.sum()] = -np.inf
+    return float(cuts[np.argmax(gain)]), float(gain.max())
+
+
 def choose(y, raw, month, folds, old):
     candidates = {}
     for weight in (0., .5, 1.):
@@ -101,18 +117,10 @@ def choose(y, raw, month, folds, old):
     weight = min(brier, key=brier.get)
     p = candidates[weight]
     before = metrics(y, raw, old)
-    # Balance relative reductions in false alarms and misses, keeping the recall floor.
-    order = np.argsort(p)
-    cuts = np.arange(1501, 4000) / 10000
-    idx = np.searchsorted(p[order], cuts, side="right")
-    fn = np.r_[0., np.cumsum(y[order])][idx]
-    fp = len(y) - idx - (y.sum()-fn)
-    gain = np.minimum(1-fn/before["fn"], 1-fp/before["fp"])
-    gain[fn > .4*y.sum()] = -np.inf
-    threshold = float(cuts[np.argmax(gain)])
+    threshold, gain = balanced_cut(y, p, before)
     after = metrics(y, p, threshold)
     print("validation", weight, threshold, brier, before, after, flush=True)
-    if after["brier"] >= before["brier"] or gain.max() < 0:
+    if after["brier"] >= before["brier"] or gain < 0:
         raise ValueError("validation gate failed")
     policy = dict(calibration=fit(raw, y, month, weight), threshold=threshold,
                   watch_threshold=.15, high_threshold=.40)

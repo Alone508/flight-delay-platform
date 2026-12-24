@@ -14,3 +14,4 @@ dist/
 target/
 .idea/
 .DS_Store
+data/rotation/

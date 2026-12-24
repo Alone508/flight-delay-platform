@@ -9,11 +9,35 @@ from pathlib import Path
 import mysql.connector
 from kafka import KafkaConsumer
 
-DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/preflight-v3.2.json"
+DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/preflight-v4.json"
+
+
+ROTATION = ["fleet_volume", "fleet_late", "fleet_backlog", "fleet_delay", "inbound_volume",
+            "inbound_late", "inbound_pressure", "inbound_tight", "link_confidence", "turn_minutes",
+            "incoming_delay", "turn_pressure", "incoming_arrived"]
+
+
+def validate_policy(config):
+    params = config["calibration"]
+    if not (0 < config["watch_threshold"] < config["threshold"] < config["high_threshold"] < 1
+            and len(params["intercepts"]) == 12 and 0 < params["slope"] < math.inf
+            and all(map(math.isfinite, params["intercepts"]))):
+        raise ValueError("invalid alert policy")
 
 
 def load_model(path=DEFAULT_MODEL):
     model = json.loads(Path(path).read_text())
+    if model.get("fallback") == "preflight-v3.2":
+        backup = load_model(DEFAULT_MODEL.with_name("preflight-v3.2.json"))
+        if set(model["horizons"]) != {"120", "30"}:
+            raise ValueError("missing propagation horizon")
+        for lead, part in model["horizons"].items():
+            if part:
+                validate_policy(part)
+                part["backup"] = backup["horizons"][lead]
+            else:
+                model["horizons"][lead] = backup["horizons"][lead]
+        return model
     if "base" not in model:
         return model
     # The policy references immutable local weights, never a path from an event.
@@ -23,11 +47,7 @@ def load_model(path=DEFAULT_MODEL):
     if base["version"] != model["base"]:
         raise ValueError("incorrect calibration base")
     for lead, config in model["horizons"].items():
-        params = config["calibration"]
-        if not (0 < config["watch_threshold"] < config["threshold"] < config["high_threshold"] < 1
-                and len(params["intercepts"]) == 12 and 0 < params["slope"] < math.inf
-                and all(map(math.isfinite, params["intercepts"]))):
-            raise ValueError("invalid alert policy")
+        validate_policy(config)
         base["horizons"][lead].update(config)
     base["version"] = model["version"]
     return base
@@ -57,6 +77,18 @@ def features(event):
     if not 0 <= late <= count:
         raise ValueError("invalid observed departure counts")
     dynamic = {}
+    rotation = event.get("rotation")
+    if rotation is not None:
+        if rotation.get("as_of") != event["source_time"]:
+            raise ValueError("rotation observation time mismatch")
+        for key in ROTATION:
+            value = rotation.get(key)
+            if not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0:
+                raise ValueError("invalid rotation feature " + key)
+            if key in ("fleet_late", "fleet_backlog", "inbound_late", "inbound_tight",
+                       "link_confidence", "incoming_arrived") and value > 1:
+                raise ValueError("invalid rotation rate " + key)
+            dynamic[key] = value
     for key in ("30", "60", "360", "severe"):
         n, delayed = recent.get(key, (0, 0))
         if not 0 <= delayed <= n:
@@ -91,9 +123,16 @@ def calibrate(raw, month, params):
     return 1 / (1 + math.exp(-max(-700., min(700., z))))
 
 
+def select_part(part, x):
+    if "backup" in part and "fleet_volume" not in x:
+        return part["backup"]
+    return part
+
+
 def probability(model, x):
     if model.get("schema") == 2:
         model = model["horizons"][str(x["lead"])]
+    model = select_part(model, x)
     raw = raw_probability(model, x)
     return calibrate(raw, x["season"], model["calibration"]) if "calibration" in model else raw
 
@@ -129,6 +168,8 @@ def apply(cur, event, model):
             raise ValueError("event predates holdout period")
         selected = model["horizons"][str(event["lead"])] if model["schema"] == 2 else model
         x = features(event)
+        selected = select_part(selected, x)
+        version = model.get("fallback") if "fallback" in model and not selected.get("rotation") else model["version"]
         x["high_threshold"] = selected.get("high_threshold", 2 * selected["threshold"])
         raw = raw_probability(selected, x)
         score = calibrate(raw, x["season"], selected.get("calibration"))
@@ -145,7 +186,7 @@ def apply(cur, event, model):
             "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(6),%s,%s,%s,%s,%s,%s) "
             "ON DUPLICATE KEY UPDATE seq=VALUES(seq)",
             (run, seq, event["lead"], x["airline"], flight["fl_number"], x["origin"], x["dest"],
-             event["scheduled_time"], event["source_time"], deadline, speed, model["version"],
+             event["scheduled_time"], event["source_time"], deadline, speed, version,
              score, selected["threshold"], json.dumps(x, allow_nan=False)))
     elif event["event_type"] == "flight_status":
         cur.execute("INSERT INTO preflight_outcome (run_id,seq,departure_marker) VALUES (%s,%s,%s) "

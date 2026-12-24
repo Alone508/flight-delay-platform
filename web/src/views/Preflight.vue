@@ -35,7 +35,10 @@
           </table>
         </template>
         <h3>按预测时点评估</h3>
-        <p class="muted">精确率和召回率只统计及时评分且有有效结果的航班。取消、备降及缺少到达时间的航班不参与评估。Brier 分数越低越好。v3.2 显示校准概率，超过 15% 为关注，超过对应阈值为预警，超过 40% 为高风险。</p>
+        <p class="muted">精确率和召回率只统计及时评分且有有效结果的航班。取消、备降及缺少到达时间的航班不参与评估。Brier 分数越低越好。v3.2 及后续版本显示校准概率，超过 15% 为关注，超过对应阈值为预警，超过 40% 为高风险。</p>
+        <p v-if="data.metrics.some(m => m.model_version === 'preflight-v4')" class="muted">
+          v4 根据上月飞机周转记录推断可能的前序航班，实际执飞飞机可能不同。缺少传播数据时使用 v3.2。
+        </p>
         <table class="table">
           <thead><tr><th>模型 / 阈值</th><th>起飞前</th><th>评分</th><th>迟到</th><th>预警</th><th>平均预警提前量</th><th>已评估</th><th>精确率</th><th>召回率</th><th>延误 F1</th><th>Brier</th></tr></thead>
           <tbody><tr v-for="m in data.metrics" :key="m.model_version + m.horizon">

@@ -19,7 +19,11 @@ spark-submit "${SPARK_CONF[@]}" "$PROJECT_DIR/spark/batch/ads_stats.py"
 echo "=== ads_flight_list ==="
 spark-submit "${SPARK_CONF[@]}" "$PROJECT_DIR/spark/batch/ads_flight_list.py"
 echo "=== train_model ==="
+rotation_args=()
+if [ -d "$PROJECT_DIR/data/rotation/features/0" ]; then
+  rotation_args=(--rotation-path "file:$PROJECT_DIR/data/rotation/features/0")
+fi
 spark-submit "${SPARK_CONF[@]}" --conf spark.sql.shuffle.partitions=64 \
   --conf spark.sql.adaptive.coalescePartitions.enabled=false \
-  "$PROJECT_DIR/spark/batch/train_model.py" --models lr,rf,gbt --tree-sample 1
+  "$PROJECT_DIR/spark/batch/train_model.py" --models lr,rf,gbt --tree-sample 1 "${rotation_args[@]}"
 echo "batch done"

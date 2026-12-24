@@ -109,16 +109,17 @@ class PreflightTests(unittest.TestCase):
     def test_calibration(self):
         from scipy.special import expit, logit
         old = load_model(DEFAULT_MODEL.with_name("preflight-v3.1.json"))
+        calibrated = load_model(DEFAULT_MODEL.with_name("preflight-v3.2.json"))
         self.assertEqual(calibrate(.4, 1, None), .4)
         for plan in self.play()[:2]:
             x = features(plan)
-            params = self.model["horizons"][str(x["lead"])]["calibration"]
+            params = calibrated["horizons"][str(x["lead"])]["calibration"]
             raw = probability(old, x)
             for month in range(1, 13):
                 expected = expit(params["slope"] * logit(raw) + params["intercepts"][month - 1])
                 self.assertAlmostEqual(calibrate(raw, month, params), expected)
                 if month == x["season"]:
-                    self.assertAlmostEqual(probability(self.model, x), expected)
+                    self.assertAlmostEqual(probability(calibrated, x), expected)
             self.assertEqual(calibrate(0., 1, params), 0.)
             self.assertEqual(calibrate(1., 1, params), 1.)
 
