@@ -10,7 +10,8 @@
 
     <Preflight />
     <h3>离线评测 · 2019–2021 训练 / 2022 验证 / 2023 测试</h3>
-    <div v-if="error" class="card" style="border-color: rgba(255,93,108,.5); color: var(--red)">{{ error }}</div>
+    <div v-if="loading" class="empty">正在读取离线评测…</div>
+    <div v-if="error" class="card">{{ error }} <button class="btn" @click="load">重试</button></div>
 
     <div class="grid cards" style="margin-bottom: 16px" v-if="latest">
       <div class="card"><h3>测试 AUC</h3><div class="metric">{{ fmt(latest.auc) }}</div></div>
@@ -30,7 +31,8 @@
     </div>
 
     <div class="card" style="margin-bottom: 16px">
-      <h3>模型对比</h3>
+      <h3>离线模型效果对比</h3>
+      <ModelComparison :key="metrics.map(m => m.model_version).join()" v-if="metrics.length > 1" :metrics="metrics" :current="latest.model_version" />
       <p class="muted">旧版 RF / GBT 仅记录调优阈值，实际分类使用默认阈值。修复后的版本带 v2 标识。</p>
       <table class="table" v-if="metrics.length">
         <thead><tr><th>模型</th><th>版本</th><th>验证 AUC</th><th>测试 AUC</th><th>PR-AUC</th><th>阈值</th><th>Accuracy</th><th>延误 F1</th><th>加权 F1</th><th>训练时间</th></tr></thead>
@@ -49,12 +51,12 @@
           </tr>
         </tbody>
       </table>
-      <div v-else class="empty">暂无模型指标，请先运行 train_model.py</div>
+      <div v-else-if="!loading && !error" class="empty">暂无模型指标</div>
     </div>
 
     <div class="card">
       <h3>高风险航班（2023 测试集离线评分，按预测分数降序）</h3>
-      <div v-if="!predictions.length" class="empty">暂无预测结果</div>
+      <div v-if="!predictions.length" class="empty">{{ loading ? '正在读取…' : predictionError || '暂无预测结果' }}</div>
       <table v-else class="table">
         <thead><tr><th>日期</th><th>航司</th><th>航班号</th><th>航线</th><th>计划起飞</th><th>风险分</th><th>预测</th></tr></thead>
         <tbody>
@@ -74,6 +76,7 @@
 </template>
 
 <script setup>
+import ModelComparison from './ModelComparison.vue'
 import Preflight from './Preflight.vue'
 import { nextTick, onMounted, onUnmounted, ref } from 'vue'
 import * as echarts from 'echarts'
@@ -83,6 +86,8 @@ const metrics = ref([])
 const predictions = ref([])
 const latest = ref(null)
 const error = ref('')
+const loading = ref(true)
+let disposed = false
 const cmEl = ref(null)
 const fiEl = ref(null)
 let cmChart = null
@@ -143,33 +148,43 @@ function renderImportance() {
   })
 }
 
+const predictionError = ref('')
 async function load() {
-  try {
-    const [m, p] = await Promise.all([api.modelMetrics(), api.predictionsTop(20)])
-    metrics.value = m || []
-    predictions.value = p || []
-    const version = predictions.value[0]?.model_version
-    latest.value = metrics.value.find((x) => x.model_version === version) || metrics.value[0] || null
-    error.value = ''
-    await nextTick()
-    renderConfusion()
-    renderImportance()
-  } catch (e) {
-    error.value = '接口请求失败：' + e.message
+  if (disposed) return
+  loading.value = true
+  error.value = ''
+  const [m, p] = await Promise.allSettled([api.modelMetrics(), api.predictionsTop(20)])
+  if (disposed) return
+  loading.value = false
+  metrics.value = m.value || []
+  predictions.value = p.value || []
+  predictionError.value = p.status === 'rejected' ? '高风险列表读取失败' : ''
+  error.value = [m.status === 'rejected' ? '模型指标读取失败' : '', predictionError.value].filter(Boolean).join(' · ')
+  const version = predictions.value[0]?.model_version
+  latest.value = metrics.value.find(x => x.model_version === version) || null
+  if (!latest.value && metrics.value.length) {
+    latest.value = metrics.value[0]
+    error.value = [error.value, '未匹配到发布版本，展示最近一条评测'].filter(Boolean).join(' · ')
   }
+  await nextTick()
+  if (disposed) return
+  cmChart.clear()
+  fiChart.clear()
+  renderConfusion()
+  renderImportance()
 }
 
 function onResize() { cmChart?.resize(); fiChart?.resize() }
 
-onMounted(async () => {
-  await nextTick()
+onMounted(() => {
   cmChart = echarts.init(cmEl.value)
   fiChart = echarts.init(fiEl.value)
-  await load()
+  load()
   window.addEventListener('resize', onResize)
 })
 
 onUnmounted(() => {
+  disposed = true
   window.removeEventListener('resize', onResize)
   cmChart?.dispose()
   fiChart?.dispose()

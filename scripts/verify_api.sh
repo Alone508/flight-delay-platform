@@ -10,7 +10,7 @@ FAIL=0
 
 check() {
   local name=$1 path=$2
-  if curl -s --noproxy '*' "$BASE$path" | grep -q '"code":0'; then
+  if curl -s --noproxy '*' "$BASE$path" | grep '"code":0' >/dev/null; then
     echo "PASS  $name"; PASS=$((PASS + 1))
   else
     echo "FAIL  $name"; FAIL=$((FAIL + 1))
@@ -27,6 +27,8 @@ check "delay/heatmap" "/api/delay/heatmap"
 check "routes/top" "/api/routes/top?limit=5"
 check "airports" "/api/airports"
 check "alerts" "/api/alerts?limit=5"
+check "replay status" "/api/replay"
+check "prediction runs" "/api/predictions/runs"
 check "predictions/realtime" "/api/predictions/realtime"
 check "predictions/top" "/api/predictions/top?limit=5"
 check "model/metrics" "/api/model/metrics"

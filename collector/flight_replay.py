@@ -13,6 +13,7 @@ speedup=1440 表示 1 个历史日压缩到 1 个现实分钟。
 from __future__ import annotations
 
 import argparse
+import select
 from bisect import bisect_left
 from collections import defaultdict
 import datetime as dt
@@ -254,7 +255,7 @@ def attach_rotation(event, row, rotations):
 
 
 def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=False, predict=False,
-           rotation_dir=None):
+           rotation_dir=None, web_date=None):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     offset_path.parent.mkdir(parents=True, exist_ok=True)
     weather = weather or {}
@@ -267,7 +268,11 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
     items = timeline(df, predict)
     with out_path.open("a", encoding="utf-8") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if web_date and reset and offset_path.exists() and not read_offset(offset_path).get("finished"):
+            raise ValueError("已有未完成的回放")
         state = {} if reset else read_offset(offset_path)
+        if web_date and not reset and (not state or state.get("web_date") != web_date):
+            raise ValueError("回放日期或位点不匹配")
         if state.get("finished"):
             if not loop:
                 log("已完成，重新开始请使用 --reset")
@@ -292,6 +297,8 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
                 state = dict(run_id=uuid.uuid4().hex, range=signature, written=0, total=len(df),
                              started_at=iso_z(dt.datetime.now(dt.timezone.utc)), finished=False,
                              weather_matches=0, predict=predict, cursor=0, plans=0, results=0)
+            if web_date:
+                state["web_date"] = web_date
             start = state["written"]
             stop = min(start + limit, len(df)) if limit else len(df)
             state.update(speedup=speedup, status="RUNNING", resumed_at=iso_z(dt.datetime.now(dt.timezone.utc)))
@@ -301,13 +308,22 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
                 anchor = items[cursor][0]
                 clock = time.monotonic()
                 for position in range(cursor, len(items)):
+                    # A pause is acknowledged only between complete events.
+                    if web_date and select.select([0], [], [], 0)[0]:
+                        break
                     src, _, i, kind, lead = items[position]
                     row = df.iloc[i]
                     target = clock + (src - anchor).total_seconds() / speedup
                     while (wait := target - time.monotonic()) > 0:
-                        time.sleep(min(wait, 5))
+                        if web_date:
+                            if select.select([0], [], [], min(wait, 5))[0]:
+                                break
+                        else:
+                            time.sleep(min(wait, 5))
                         if wait > 5:
                             save(offset_path, state)
+                    if web_date and select.select([0], [], [], 0)[0]:
+                        break
                     event = (forecast_event(row, src, kind, lead, weather, speedup) if predict
                              else build_event(row, dt.datetime.now(dt.timezone.utc)))
                     event.update(run_id=state["run_id"], seq=i + 1)
@@ -336,7 +352,7 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
                 raise
             state["status"] = "FINISHED" if state["finished"] else "PAUSED"
             save(offset_path, state)
-            log(f"{state['run_id']} {state['status']} {stop}/{len(df)}")
+            log(f"{state['run_id']} {state['status']} {state['written']}/{len(df)}")
             if not loop or limit:
                 return
             time.sleep(2)
@@ -345,6 +361,7 @@ def replay(df, out_path, offset_path, speedup, limit, loop, weather=None, reset=
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Flight event replayer")
+    ap.add_argument("--web", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--csv", default=DEFAULT_CSV)
     ap.add_argument("--start-date", default="2019-01-01")
     ap.add_argument("--end-date", default="2019-01-10")
@@ -364,7 +381,8 @@ def main() -> int:
         ap.error("倍速和条数必须为正数")
     df = load_rows(Path(args.csv), args.start_date, args.end_date)
     replay(df, Path(args.output), Path(args.offset_file), args.speedup, args.limit, args.loop,
-           history(df, args.weather_dir), args.reset, args.predict, args.rotation_dir)
+           history(df, args.weather_dir), args.reset, args.predict, args.rotation_dir,
+           args.start_date if args.web else None)
     return 0
 
 

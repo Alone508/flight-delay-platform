@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 import pyarrow as pa
@@ -48,6 +49,20 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual([e["seq"] for e in lines], [1, 2, 3, 1, 2, 3])
         self.assertEqual(lines[0]["source_time"], "2019-01-01T09:59:00")
         self.assertIsNone(lines[0]["flight"]["dep_delay"])
+
+    def test_web_pause_preserves_run(self):
+        day = "2019-01-01"
+        with patch("collector.flight_replay.select.select", return_value=([0], [], [])):
+            paused = self.play(limit=None, web_date=day, reset=True)
+        self.assertEqual((paused["status"], paused["cursor"]), ("PAUSED", 0))
+        with self.assertRaises(ValueError):
+            self.play(limit=None, web_date=day, reset=True)
+        with self.assertRaises(ValueError):
+            self.play(limit=None, web_date="2019-01-02")
+        with patch("collector.flight_replay.select.select", return_value=([], [], [])):
+            done = self.play(limit=None, web_date=day)
+        self.assertEqual(done["run_id"], paused["run_id"])
+        self.assertEqual((done["status"], done["written"]), ("FINISHED", 3))
 
     def test_changed_source(self):
         self.play(limit=1)

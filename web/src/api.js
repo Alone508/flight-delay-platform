@@ -25,7 +25,12 @@ export const api = {
   routesTop: (limit = 20) => http.get('/routes/top', { params: { limit } }),
   airports: () => http.get('/airports'),
   alerts: (limit = 20) => http.get('/alerts', { params: { limit } }),
-  preflight: () => http.get('/predictions/realtime'),
+  preflight: (params) => http.get('/predictions/realtime', { params }),
+  runs: () => http.get('/predictions/runs'),
+  replay: () => http.get('/replay'),
+  control: (action, params, token) => http.post('/replay/' + action, null, {
+    params, headers: { 'X-Replay-Token': token }
+  }),
   predictionsTop: (limit = 20) => http.get('/predictions/top', { params: { limit } }),
   modelMetrics: () => http.get('/model/metrics'),
   flights: (params) => http.get('/flights', { params }),

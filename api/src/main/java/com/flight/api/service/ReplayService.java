@@ -39,13 +39,19 @@ public class ReplayService {
         return state.path("predict").asBoolean() ? state.path("run_id").asText() : "live";
     }
 
+    public JsonNode state() throws IOException {
+        return Files.exists(offset) ? mapper.readTree(offset.toFile()) : mapper.createObjectNode();
+    }
+
+    public Path offsetPath() { return offset; }
+
     private long age(JsonNode state, String field) {
         return Math.max(0, Duration.between(OffsetDateTime.parse(state.path(field).asText()).toInstant(), Instant.now()).getSeconds());
     }
 
     @Transactional(readOnly = true)
     public Map<String, Object> snapshot() throws IOException {
-        JsonNode state = Files.exists(offset) ? mapper.readTree(offset.toFile()) : mapper.createObjectNode();
+        JsonNode state = state();
         Map<String, Object> data = new LinkedHashMap<>();
         String run = state.path("run_id").asText("");
         if (run.isEmpty()) {

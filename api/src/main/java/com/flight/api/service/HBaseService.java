@@ -97,6 +97,19 @@ public class HBaseService {
             out.put(column, value);
             out.put(column + "_timestamp", cell.get("timestamp"));
         }
+        // Legacy cells contain literal NaN and use departure delay for info:status.
+        for (String key : new String[]{"info:dep_delay", "info:arr_delay"}) {
+            String value = (String) out.get(key);
+            if (value == null || value.isEmpty() || "nan".equalsIgnoreCase(value)) out.put(key, null);
+        }
+        out.put("info:dep_status", status(out, "info:dep_delay"));
+        out.put("info:status", status(out, "info:arr_delay"));
         return out;
+    }
+
+    private String status(Map<String, Object> row, String key) {
+        if ("1".equals(row.get("info:cancelled"))) return "cancelled";
+        String delay = (String) row.get(key);
+        return delay == null ? "unknown" : Double.parseDouble(delay) >= 15 ? "delayed" : "ontime";
     }
 }

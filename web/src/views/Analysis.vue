@@ -3,40 +3,58 @@
     <div class="page-head">
       <div>
         <h2>延误分析</h2>
-        <p>航司 / 机场准点率、五类延误原因、星期×小时热力图与 Top 航线</p>
+        <p>按到达延误统计 · 月份仅筛选延误原因，留空取最新 · 热力图和航线使用全部历史数据</p>
       </div>
       <div class="row">
-        <input v-model="month" placeholder="YYYY-MM（留空取最新）" />
+        <input v-model="month" type="month" aria-label="延误原因月份" />
         <button class="btn" @click="loadCauses">查询原因</button>
       </div>
     </div>
 
-    <div v-if="error" class="card" style="border-color: rgba(255,93,108,.5); color: var(--red)">{{ error }}</div>
-
     <div class="grid" style="grid-template-columns: 1fr 1fr; margin-bottom: 16px">
-      <div class="card chart-card"><h3>航司准点率</h3><div ref="airlineEl" class="chart"></div></div>
-      <div class="card chart-card"><h3>机场准点率</h3><div ref="airportEl" class="chart"></div></div>
+      <div class="card chart-card"><h3>航司准点率 {{ months.airline }}</h3>
+        <div v-if="notices.airline" class="empty">{{ notices.airline }}
+          <button class="btn" v-if="notices.airline !== '加载中…'" @click="load('airline')">重试</button>
+        </div>
+        <div v-show="!notices.airline" ref="airlineEl" class="chart"></div></div>
+      <div class="card chart-card"><h3>机场准点率 {{ months.airport }}</h3>
+        <div v-if="notices.airport" class="empty">{{ notices.airport }}
+          <button class="btn" v-if="notices.airport !== '加载中…'" @click="load('airport')">重试</button>
+        </div>
+        <div v-show="!notices.airport" ref="airportEl" class="chart"></div></div>
     </div>
 
     <div class="grid" style="grid-template-columns: 1fr 1.35fr; margin-bottom: 16px">
-      <div class="card chart-card"><h3>五类延误原因占比</h3><div ref="causeEl" class="chart"></div></div>
-      <div class="card chart-card"><h3>星期 × 小时 平均延误热力图</h3><div ref="heatEl" class="chart"></div></div>
+      <div class="card chart-card"><h3>五类延误原因占比 {{ months.cause }}</h3>
+        <div v-if="notices.cause" class="empty">{{ notices.cause }}
+          <button class="btn" v-if="notices.cause !== '加载中…'" @click="load('cause')">重试</button>
+        </div>
+        <div v-show="!notices.cause" ref="causeEl" class="chart"></div></div>
+      <div class="card chart-card"><h3>星期 × 小时 平均延误热力图</h3>
+        <div v-if="notices.heat" class="empty">{{ notices.heat }}
+          <button class="btn" v-if="notices.heat !== '加载中…'" @click="load('heat')">重试</button>
+        </div>
+        <div v-show="!notices.heat" ref="heatEl" class="chart"></div></div>
     </div>
 
     <div class="card chart-card">
       <h3>Top 20 航线（经纬度连线）</h3>
-      <div ref="routeEl" class="chart tall"></div>
+      <div v-if="notices.route" class="empty">{{ notices.route }}
+        <button class="btn" v-if="notices.route !== '加载中…'" @click="load('route')">重试</button>
+      </div>
+      <div v-show="!notices.route" ref="routeEl" class="chart tall"></div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { reactive, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { api } from '../api'
 
 const month = ref('')
-const error = ref('')
+const notices = reactive({})
+const months = reactive({})
 const airlineEl = ref(null)
 const airportEl = ref(null)
 const causeEl = ref(null)
@@ -166,43 +184,54 @@ function renderRoutes(data) {
   })
 }
 
-async function loadCauses() {
-  try {
-    const data = await api.delayCauses(month.value.trim() || undefined)
-    renderCause(data)
-  } catch (e) { error.value = e.message }
+const sources = {
+  airline: [() => api.airlinesRank(10), rows => hbar('airline', rows, 'airline_name', 'ontime_rate', '#4f9cff')],
+  airport: [() => api.airportsRank(10), rows => hbar('airport', rows, 'airport', 'ontime_rate', '#35e0d0')],
+  cause: [() => api.delayCauses(month.value || undefined), renderCause],
+  heat: [api.heatmap, renderHeat],
+  route: [() => api.routesTop(20), renderRoutes]
 }
+const versions = {}
+let disposed = false
+function loadCauses() { load('cause') }
 
-async function load() {
+async function load(key) {
+  const id = versions[key] = (versions[key] || 0) + 1
+  notices[key] = '加载中…'
+  months[key] = ''
   try {
-    const [airlines, airports, causes, heat, routes] = await Promise.all([
-      api.airlinesRank(10), api.airportsRank(10), api.delayCauses(month.value.trim() || undefined),
-      api.heatmap(), api.routesTop(20)
-    ])
-    error.value = ''
+    const [query, render] = sources[key]
+    const rows = await query()
+    if (disposed || id !== versions[key]) return
+    if (!rows?.length) {
+      notices[key] = '当前范围暂无数据'
+      return
+    }
+    months[key] = rows[0].stat_month
+    notices[key] = ''
     await nextTick()
-    hbar('airline', airlines, 'airline_name', 'ontime_rate', '#4f9cff')
-    hbar('airport', airports, 'airport', 'ontime_rate', '#35e0d0')
-    renderCause(causes)
-    renderHeat(heat)
-    renderRoutes(routes)
-  } catch (e) { error.value = '接口请求失败：' + e.message }
+    if (disposed || id !== versions[key]) return
+    charts[key].resize()
+    render(rows)
+  } catch {
+    if (!disposed && id === versions[key]) notices[key] = '读取失败，请重试'
+  }
 }
 
 function onResize() { Object.values(charts).forEach((c) => c?.resize()) }
 
-onMounted(async () => {
-  await nextTick()
+onMounted(() => {
   charts.airline = echarts.init(airlineEl.value)
   charts.airport = echarts.init(airportEl.value)
   charts.cause = echarts.init(causeEl.value)
   charts.heat = echarts.init(heatEl.value)
   charts.route = echarts.init(routeEl.value)
-  await load()
+  Object.keys(sources).forEach(load)
   window.addEventListener('resize', onResize)
 })
 
 onUnmounted(() => {
+  disposed = true
   window.removeEventListener('resize', onResize)
   Object.values(charts).forEach((c) => c?.dispose())
 })

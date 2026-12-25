@@ -25,6 +25,7 @@ public class FlightController {
     @GetMapping("/flights")
     public ApiResponse<Map<String, Object>> flights(
             @RequestParam(required = false) String date,
+            @RequestParam(required = false) Integer number,
             @RequestParam(required = false) String airline,
             @RequestParam(required = false) String origin,
             @RequestParam(required = false) String dest,
@@ -32,7 +33,7 @@ public class FlightController {
             @RequestParam(required = false) Double maxDelay,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int size) {
-        return ApiResponse.ok(queryService.flightList(date, airline, origin, dest, minDelay, maxDelay, page, size));
+        return ApiResponse.ok(queryService.flightList(date, airline, origin, dest, number, minDelay, maxDelay, page, size));
     }
 
     @GetMapping("/flights/{rowkey}")

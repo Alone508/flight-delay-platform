@@ -23,6 +23,16 @@ def snapshot(total, delayed, cancelled, avg):
 
 
 class SinkTests(unittest.TestCase):
+    def test_arrival_status(self):
+        from collector import backfill_hbase_detail as backfill
+        for module in (sink, backfill):
+            self.assertEqual(module.status_of(dict(dep_delay=-8, arr_delay=25)), "delayed")
+            self.assertEqual(module.status_of(dict(dep_delay=30, arr_delay=14)), "ontime")
+            self.assertEqual(module.status_of(dict(cancelled=1)), "cancelled")
+            for value in (None, float("nan"), "NaN"):
+                self.assertEqual(module.b(value), b"")
+                self.assertEqual(module.status_of(dict(arr_delay=value)), "unknown")
+
     def test_recovery(self):
         with closing(kpi.mysql_conn()) as conn, closing(conn.cursor()) as cur:
             for name in ("ads_realtime_kpi", "ads_alerts"):

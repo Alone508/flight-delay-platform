@@ -16,13 +16,15 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 
 
 def b(v) -> bytes:
-    return b"" if v is None else str(v).encode("utf-8")
+    return b"" if v is None or str(v).lower() == "nan" else str(v).encode("utf-8")
 
 
 def status_of(f: dict) -> str:
     if int(f.get("cancelled") or 0) == 1:
         return "cancelled"
-    if float(f.get("dep_delay") or 0) >= 15:
+    if not b(f.get("arr_delay")):
+        return "unknown"
+    if float(f["arr_delay"]) >= 15:
         return "delayed"
     return "ontime"
 
@@ -49,7 +51,7 @@ def main() -> int:
             except json.JSONDecodeError:
                 skipped += 1
                 continue
-            if event.get("event_type") != "flight_status":
+            if event.get("event_type") != ("flight_result" if event.get("forecast") else "flight_status"):
                 skipped += 1
                 continue
             f = event.get("flight") or {}

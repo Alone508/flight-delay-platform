@@ -9,6 +9,7 @@ from pathlib import Path
 import mysql.connector
 from kafka import KafkaConsumer
 
+REGISTRY = Path(__file__).resolve().parents[2] / "data/models"
 DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/preflight-v4.json"
 
 
@@ -159,6 +160,35 @@ def raw_probability(model, x):
     return 1 / (1 + math.exp(-max(-700., z)))
 
 
+# Each comparison changes one group, keeping the flight and calibration fixed.
+# These are sensitivity estimates, not additive contributions or causal claims.
+REFERENCES = {
+    "turn": dict(link_confidence=0., turn_minutes=0., incoming_delay=0., turn_pressure=0., incoming_arrived=0.),
+    "arrivals": dict(inbound_late=.18, inbound_pressure=0., inbound_tight=.05),
+    "fleet": dict(fleet_late=.18, fleet_backlog=.05, fleet_delay=0.),
+    "airport": dict(recent_rate=.18, rate_30=.18, rate_60=.18, rate_360=.18, rate_trend=0., severe_rate=.05),
+    "weather": dict(wind=5., wind_change=0., precip=0., rain_3h=0., temp=15.),
+}
+
+
+def explain(part, row, score):
+    changes = []
+    for key, reference in REFERENCES.items():
+        if not reference.keys() <= row.keys() or (key == "weather" and row["weather_missing"]):
+            continue
+        delta = score - probability(part, dict(row, **reference))
+        if abs(delta) >= .001:
+            changes.append(dict(group=key, delta=round(delta, 5)))
+    return sorted(changes, key=lambda item: abs(item["delta"]), reverse=True)[:3]
+
+
+def active_path():
+    if os.getenv("PREFLIGHT_MODEL"):
+        return Path(os.environ["PREFLIGHT_MODEL"]).resolve(strict=True)
+    current = REGISTRY / "active.json"
+    return current.resolve(strict=True) if current.is_symlink() else DEFAULT_MODEL
+
+
 def apply(cur, event, model):
     run, seq = event.get("run_id") or "live", event["seq"]
     sent = utc(event["event_time"])
@@ -175,6 +205,7 @@ def apply(cur, event, model):
         score = calibrate(raw, x["season"], selected.get("calibration"))
         if "calibration" in selected:
             x.update(raw_score=raw, watch_threshold=selected["watch_threshold"])
+            x["explanation"] = explain(selected, x, score)
         speed = float(event["speedup"]) if run != "live" else 1.
         if not math.isfinite(speed) or speed <= 0:
             raise ValueError("invalid clock rate")
@@ -209,7 +240,10 @@ def connect():
 
 
 def main():
-    model = load_model(os.getenv("PREFLIGHT_MODEL", DEFAULT_MODEL))
+    path = active_path()
+    model = load_model(path)
+    original = load_model()
+    run = None
     configs = [model["horizons"][k] for k in ("120", "30")] if model["schema"] == 2 else [model]
     if model["schema"] not in (1, 2) or any(not 0 < item["threshold"] < 1 for item in configs):
         raise ValueError("unsupported model")
@@ -228,7 +262,20 @@ def main():
             if events:
                 with closing(connect()) as conn, closing(conn.cursor()) as cur:
                     for event in events:
-                        apply(cur, event, model)
+                        batch_id = event.get("run_id") or "live"
+                        if run != batch_id or batch_id == "live":
+                            current = active_path()
+                            if current != path:
+                                model = load_model(current)
+                                path = current
+                                print("serving", model["version"], flush=True)
+                            run = batch_id
+                        # Older historical plans must not be scored by future weights.
+                        selected = model
+                        if (event["event_type"] == "flight_plan" and not os.getenv("PREFLIGHT_MODEL")
+                                and event["scheduled_time"][:10] < model["valid_from"]):
+                            selected = original
+                        apply(cur, event, selected)
                     conn.commit()
             consumer.commit()
     finally:

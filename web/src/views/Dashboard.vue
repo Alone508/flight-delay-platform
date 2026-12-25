@@ -8,13 +8,14 @@
       <div class="muted">{{ lastUpdate ? '统计截至 ' + lastUpdate : '等待数据' }}</div>
     </div>
 
+    <ReplayControls @change="load" />
     <div class="card replay" role="status">
       <strong :class="{ warning: error || ['INTERRUPTED','STALE','FAILED','INCONSISTENT'].includes(info.status) }">
         {{ error ? '接口异常' : labels[info.status] || '加载中' }}
       </strong>
       <template v-if="info.run_id">
         <span>批次 {{ info.run_id.slice(0, 8) }} · {{ info.speedup }}×</span>
-        <span>发送 {{ info.written }} / {{ info.total }}（{{ (100 * info.written / info.total).toFixed(1) }}%）</span>
+        <span>已发送起飞状态 {{ info.written }} / {{ info.total }}（{{ (100 * info.written / info.total).toFixed(1) }}%）</span>
         <span>入库 {{ info.received }} · 待同步 {{ info.pending }}</span>
         <span>历史天气匹配 {{ info.weather_matches }} / {{ info.received }}</span>
         <span v-if="info.last_source_time">回放至 {{ info.last_source_time.replace('T', ' ') }}</span>
@@ -24,10 +25,11 @@
     </div>
 
     <div v-if="error" class="card" style="border-color: rgba(255,93,108,.5); color: var(--red)">
-      {{ error }}
+      {{ error }} <button class="btn" @click="load">重试</button>
     </div>
 
-    <div class="grid cards" style="margin-bottom: 16px">
+    <div v-if="!info.status && !error" class="empty">正在加载监控快照…</div>
+    <div v-if="info.status" class="grid cards" style="margin-bottom: 16px">
       <div class="card">
         <h3>起飞准点率</h3>
         <div class="metric">{{ totals.onTimePct }}<span class="unit">%</span></div>
@@ -85,6 +87,7 @@
 </template>
 
 <script setup>
+import ReplayControls from './ReplayControls.vue'
 import Preflight from './Preflight.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import * as echarts from 'echarts'
@@ -181,12 +184,14 @@ function renderMap() {
   })
 }
 
+let disposed = false
 let loading = false
 async function load() {
   if (loading) return
   loading = true
   try {
     const snapshot = await api.snapshot()
+    if (disposed) return
     info.value = snapshot
     const { kpi: k, alerts: a, trend: t } = snapshot
     kpi.value = k || []
@@ -196,6 +201,7 @@ async function load() {
     const latest = snapshot.business_time || kpi.value.reduce((m, x) => (String(x.stat_time || '') > m ? String(x.stat_time) : m), '')
     lastUpdate.value = latest ? latest.replace('T', ' ').slice(0, 19) : ''
     await nextTick()
+    if (disposed) return
     renderTrend()
     renderMap()
   } catch (e) {
@@ -210,16 +216,16 @@ function onResize() {
   mapChart?.resize()
 }
 
-onMounted(async () => {
-  await nextTick()
+onMounted(() => {
   trendChart = echarts.init(trendEl.value)
   mapChart = echarts.init(mapEl.value)
-  await load()
+  load()
   timer = setInterval(load, 10000)
   window.addEventListener('resize', onResize)
 })
 
 onUnmounted(() => {
+  disposed = true
   clearInterval(timer)
   window.removeEventListener('resize', onResize)
   trendChart?.dispose()

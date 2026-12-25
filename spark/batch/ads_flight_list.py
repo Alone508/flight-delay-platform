@@ -40,6 +40,7 @@ def main() -> None:
         .withColumn(
             "status",
             F.when(F.col("cancelled") == 1, F.lit("cancelled"))
+            .when(F.col("arr_delay").isNull(), F.lit("unknown"))
             .when(F.col("arr_delay") >= 15, F.lit("delayed"))
             .otherwise(F.lit("ontime")),
         )

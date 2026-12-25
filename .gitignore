@@ -15,3 +15,4 @@ target/
 .idea/
 .DS_Store
 data/rotation/
+data/models/

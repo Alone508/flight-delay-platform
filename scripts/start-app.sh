@@ -6,6 +6,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/env.sh"
 LOGDIR=$PROJECT_DIR/data/logs
 mkdir -p "$LOGDIR"
+if [ ! -e "$LOGDIR/replay.token" ]; then
+  (umask 077; "$PROJECT_DIR/.venv/bin/python" -c 'import secrets; print(secrets.token_urlsafe(32))' > "$LOGDIR/replay.token")
+fi
 API_JAR=$PROJECT_DIR/api/target/flight-delay-api-1.0.0.jar
 
 wait_port() {

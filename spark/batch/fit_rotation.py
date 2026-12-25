@@ -1,4 +1,4 @@
-"""Full flight-level comparison against v3.2, with validation-only calibration and gates."""
+"""Full flight-level comparison against the active model, with validation-only calibration and gates."""
 import argparse
 import json
 from pathlib import Path
@@ -47,18 +47,34 @@ def qualifies(new, old):
             and new["fp"] <= old["fp"] and new["fn"] <= old["fn"])
 
 
-def run(df, lead, baseline, history):
-    train = df[df.fl_date < "2022-01-01"]
-    val = df[(df.fl_date >= "2022-01-01") & (df.fl_date < "2022-12-28")]
-    test = df[df.fl_date >= "2023-01-01"]
+def incumbent_scores(part, frame):
+    # The deployed model must keep its own frozen category priors.
+    lookup = frame.assign(route=frame.origin + "/" + frame.dest,
+                          carrier_origin=frame.airline + "/" + frame.origin)
+    for key, rates in part["history"].items():
+        lookup[key + "_rate"] = lookup[key].map(rates).fillna(.18)
+    return tree_scores(part, lookup)
+
+
+def run(df, lead, baseline, history, year=2023, version="v32"):
+    start = f"{year}-01-01"
+    previous = f"{year-1}-01-01"
+    cutoff = f"{year-1}-12-28"
+    train = df[df.fl_date < previous]
+    val = df[(df.fl_date >= previous) & (df.fl_date < cutoff)]
+    test = df[df.fl_date >= start]
     y = val.label.to_numpy()
     old_cut = baseline["threshold"]
-    old_raw = tree_scores(baseline, val)
-    old_val, _ = calibrated(y, old_raw, val.fl_date)
-    before = summary(y, old_val, old_cut)
+    if not len(train) or not len(test) or len(np.unique(y)) != 2:
+        raise ValueError("incomplete chronological split")
+    old_raw = incumbent_scores(baseline, val)
     old_fitted = transform(old_raw, val.fl_date.dt.month.to_numpy(), baseline["calibration"])
+    # Reproduce the same weekly out-of-fold calibration for the original window.
+    # On a newer window compare against the actual deployed calibration.
+    old_val = calibrated(y, old_raw, val.fl_date)[0] if year == int(baseline.get("year", 2023)) else old_fitted
+    before = summary(y, old_val, old_cut)
     check(baseline, val, old_fitted)
-    report = dict(train=len(train), validation=dict(v32=before), linked=int((df.link_confidence > 0).sum()))
+    report = dict(train=len(train), validation={version: before}, linked=int((df.link_confidence > 0).sum()))
     print(lead, "baseline", before, flush=True)
     winner = None
     for name, extra in [("airport", ROTATION[:8]), ("rotation", ROTATION)]:
@@ -78,7 +94,7 @@ def run(df, lead, baseline, history):
         if winner is None or result["positive_f1"] > winner[0]:
             winner = (result["positive_f1"], name, cols, model, params, threshold, raw)
     if winner is None:
-        report["winner"] = "v32"
+        report["winner"] = version
         return {}, report, None
 
     _, name, cols, model, params, cut, raw = winner
@@ -89,11 +105,11 @@ def run(df, lead, baseline, history):
     report["winner"] = name
     labels = test.label.to_numpy()
     month = test.fl_date.dt.month.to_numpy()
-    previous = transform(tree_scores(baseline, test), month, baseline["calibration"])
+    previous = transform(incumbent_scores(baseline, test), month, baseline["calibration"])
     selected = transform(model.predict(test[cols], num_threads=4), month, params)
     check(baseline, test, previous)
     check(artifact, test, selected)
-    report["test"] = dict(v32=summary(labels, previous, old_cut), selected=summary(labels, selected, cut))
+    report["test"] = {version: summary(labels, previous, old_cut), "selected": summary(labels, selected, cut)}
     print(lead, "test", report["test"], flush=True)
     actions = test[KEY + ["label"]].copy()
     actions["old" + lead] = previous > old_cut
@@ -106,15 +122,22 @@ def main():
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("rotation", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, default=MODELS / "preflight-v4.json")
+    parser.add_argument("--test-year", type=int, default=2023)
     args = parser.parse_args()
-    baseline = load_model(MODELS / "preflight-v3.2.json")
+    baseline = load_model(args.baseline)
+    if args.test_year < int(baseline["valid_from"][:4]):
+        raise ValueError("cannot validate on the incumbent training period")
+    for part in baseline["horizons"].values():
+        part["year"] = int(baseline["valid_from"][:4])
     report, parts, history, actions = {}, {}, {}, {}
     for k in HISTORY:
         rates = pq.read_table(args.snapshot / k).to_pandas()
         history[k] = dict(zip(rates[k], rates.rate))
     for lead in ("120", "30"):
         parts[lead], report[lead], actions[lead] = run(
-            frame(args.snapshot, args.rotation, lead), lead, baseline["horizons"][lead], history)
+            frame(args.snapshot, args.rotation, lead), lead, baseline["horizons"][lead], history,
+            args.test_year, baseline["version"])
     if all(parts.values()):
         joined = actions["120"].merge(actions["30"], on=KEY + ["label"], validate="one_to_one")
         assert len(joined) == len(actions["120"]) == len(actions["30"])
@@ -122,10 +145,10 @@ def main():
             k: flight_metrics(joined.label.to_numpy(), joined[k+"120"].to_numpy(), joined[k+"30"].to_numpy())
             for k in ("old", "new")}
     args.output.with_suffix(".metrics.json").write_text(json.dumps(report, indent=2, allow_nan=False))
-    if any(parts.values()):
+    if all(parts.values()):
         with args.output.open("x") as out:
-            json.dump(dict(schema=2, version=args.output.stem, fallback=baseline["version"],
-                           valid_from="2023-01-01", horizons=parts), out, allow_nan=False, separators=(",", ":"))
+            json.dump(dict(schema=2, version=args.output.stem, fallback="preflight-v3.2",
+                           valid_from=f"{args.test_year}-01-01", horizons=parts), out, allow_nan=False, separators=(",", ":"))
 
 
 if __name__ == "__main__":

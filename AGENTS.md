@@ -57,3 +57,13 @@
 - 后端改动在 api 下执行 `mvn test` 和 `mvn package`。启动脚本仅在 JAR 缺失时构建，已有进程需重启才能加载新包。前端在 web 下执行 `npm run build`，需要浏览器验收时用 Node 20 在根目录执行 `node web/scripts/screenshot.mjs`。
 - `scripts/run-batch.sh` 顺序运行清洗、统计、列表和训练，--skip-dwd 仅跳过清洗。批作业会覆盖已有输出，日常启动或轻量检查无需执行。单机内存有限，避免重训练与 YARN、流作业争用资源。
 - 按需依次执行 `scripts/stop-app.sh`、`scripts/stop-streaming.sh`、`scripts/stop-all.sh`。不要为无关任务中断已有服务。
+
+## 第八阶段运维约束
+- 见 [监控与重训](docs/第八阶段收尾报告.md)。在线模型优先级为 PREFLIGHT_MODEL、data/models/active.json 软链接、内置 v4。保留回滚文件与 v3.2、v3.1 降级依赖。注册目录与状态文件不入库。
+- run-batch.sh 结束时检查在线重训。修改发布逻辑须运行 scripts/test_model_ops.py，两个提前量均严格胜过当前基线才能整体切换。不得以回放标签训练或以测试集选模。
+- 解释随首次评分保存，旧记录可以为空。监控按运行、实际模型和提前量隔离。修改查询时用 scripts/TestPreflightQuery.java 做回滚事务验证。
+
+## 网页回放和查询
+- 启动脚本在 data/logs 生成仅供本机操作者使用的 replay.token。禁止提交、打印或通过 GET 接口返回口令。写操作校验 X-Replay-Token，仅允许固定的预测回放命令。暂停通过关闭子进程标准输入通知采集器，在事件边界保存位点。存量 CLI 任务沿用命令行管理。
+- 明细列表按日期、计划时间、rowkey 稳定分页。status 和 info:status 表示到达状态，info:dep_status 表示起飞状态。历史 HBase 记录在读取时兼容，取消优先，延误为空显示未知。保持流式写入与历史回填一致。
+- 预测页选定批次后停用跟随轮询，筛选只影响到达结果列表。按计划日期查找覆盖该日的整个批次。模型对比只读现有指标。操作和验收见 docs/PRED.md，桌面回归使用 Node 20 执行 node web/scripts/regression.mjs。

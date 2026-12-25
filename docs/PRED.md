@@ -146,3 +146,20 @@ avg_dep_delay > 30 分钟  或  delayed_ratio > 0.30
 ### 2. 航班级预测与机场统计分开
 
 上述阈值告警表示已发生的机场起飞异常。航班级预警由独立消费者对计划事件评分。历史 `train_model.py` 产生的 ads_predictions 仍只用于离线对比。
+
+### 实时模型监控
+`GET /api/predictions/realtime` 增加 health 数组与 retraining 状态。upcoming 和 results 中的 explanation 是可空 JSON 字符串，数组项 group 表示特征组，delta 乘 100 为概率差（百分点）。历史记录缺失解释时无需补写。窗口与解释定义见[第八阶段报告](第八阶段收尾报告.md)。
+
+## 网页回放与批次复核
+
+1. 先运行 `scripts/start-all.sh --with-streaming` 和 `scripts/start-app.sh`。在本机打开大屏并展开预测回放控制。口令保存在权限为 600 的 `data/logs/replay.token`，关闭控制面板会清空输入框。避免通过公共网络传送口令。
+2. 选择 2023 年 1 至 8 月中的一天，确认后创建新的预测批次。GET /api/replay 查询采集进程状态，POST /api/replay/start、pause、resume 需要 X-Replay-Token。采集器加载 CSV 和天气期间可能尚未切换大屏。进程日志见 data/logs/web-replay.out。网页复用同一个日志、独占文件锁和位点，不能接管 CLI 批次或覆盖未完成任务。
+3. 暂停在完整事件之间生效，续播保留 run_id、游标与输入一致性校验。关闭网页不会暂停进程。暂停时间会消耗已发计划的评分时限。建议使用 120×，720× 下 30 分钟预警只有 2.5 秒处理时间。迟到样本不参与命中评估。起飞状态发送达到 100% 后，仍可能有跨日到达结果等待发送。
+4. 预测页通过 GET /api/predictions/runs 按计划日期范围查找批次。选择后展示整个批次的快照，可手动刷新。GET /api/predictions/realtime 支持 run、page 和 outcome（all、hit、false、miss）。结果按到达时间倒序，每页 20 条，过滤不改变上方汇总。清空日期并选择“跟随大屏”恢复自动刷新。
+5. 离线模型选择器读取已保存的验证 AUC、测试 ROC-AUC、PR-AUC、精确率、召回率和正类 F1。对比值减基准值为差值，原始指标缺失时显示横线。旧版阈值实现不同，不能用跨口径差值决定发布。
+
+### 桌面回归
+
+加载 scripts/env.sh 后执行 `scripts/verify_api.sh`。完成预测回放且消费者追平后执行 `.venv/bin/python scripts/verify_replay.py`。需要同时核对 HDFS 时将对应 run_id 分区下载到临时目录，再以 --parquet 指定分区的父目录。
+
+使用 Node 20 运行 `node web/scripts/regression.mjs`。该只读浏览器测试依赖默认 2019 年 1 月明细样例、至少三个离线模型和最近一个含命中、漏报、误报且超过 20 条结果的预测批次。覆盖慢请求覆盖、异常重试、缺失状态、图表隔离、批次筛选、版本对比及页面卸载。另运行 `node web/scripts/screenshot.mjs` 检查正常页面控制台。

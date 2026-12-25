@@ -107,6 +107,11 @@ public class QueryService {
 
     @org.springframework.transaction.annotation.Transactional(readOnly = true)
     public Map<String, Object> preflight(String run) {
+        return preflight(run, 1, "all");
+    }
+
+    @org.springframework.transaction.annotation.Transactional(readOnly = true)
+    public Map<String, Object> preflight(String run, int page, String outcome) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("run_id", run);
         // Compare timely estimates in business-time order, independent of Kafka delivery order.
@@ -127,7 +132,7 @@ public class QueryService {
                 "WHERE timely=1 AND result_at IS NULL AND departure_marker IS NULL AND deadline>UTC_TIMESTAMP(6)) ";
         data.put("upcoming", jdbc.queryForList(current +
                 "SELECT seq,airline,fl_number,origin,dest,scheduled_time,horizon,score,threshold,model_version, " +
-                "scored_at,minutes_ahead,risk,raw_score,previous_score,transition_type,COUNT(*) OVER() active_count, " +
+                "scored_at,minutes_ahead,risk,raw_score,features->>'$.explanation' explanation,previous_score,transition_type,COUNT(*) OVER() active_count, " +
                 "SUM(warned) OVER() alert_count,SUM(grade=3) OVER() critical_count, SUM(grade=1) OVER() watch_count " +
                 "FROM current_scores WHERE rn=1 ORDER BY grade DESC,score DESC,seq LIMIT 30", run));
         data.put("flights", jdbc.queryForList(levels +
@@ -143,8 +148,27 @@ public class QueryService {
                 "SUM(IF(early_warn=1 AND late_warn=0,1,0)) cleared_count, " +
                 "SUM(IF(early_warn=1 AND late_warn=1,1,0)) persistent_count " +
                 "FROM per_flight GROUP BY model_version", run));
+        // Compare the two most recent non-overlapping windows of resolved predictions.
+        data.put("health", jdbc.queryForList(
+                "WITH ranked AS (SELECT model_version,horizon,score,actual,warned, " +
+                "ROW_NUMBER() OVER(PARTITION BY model_version,horizon ORDER BY result_at DESC,seq DESC) pos " +
+                "FROM preflight_evaluation WHERE run_id=? AND timely=1 AND actual IS NOT NULL), " +
+                "bins AS (SELECT model_version,horizon,pos<=1000 recent,LEAST(9,FLOOR(score*10)) bucket, " +
+                "COUNT(*) n,SUM(actual) positives,SUM(actual AND warned) hits, " +
+                "ABS(SUM(score-actual)) gap_sum,SUM(POW(score-actual,2)) errors " +
+                "FROM ranked WHERE pos<=2000 GROUP BY model_version,horizon,recent,bucket), " +
+                "windows_by_version AS (SELECT model_version,horizon,recent,SUM(n) n, " +
+                "SUM(hits)/NULLIF(SUM(positives),0) sensitivity,SUM(gap_sum)/SUM(n) ece, " +
+                "SUM(errors)/SUM(n) brier FROM bins GROUP BY model_version,horizon,recent) " +
+                "SELECT a.model_version,a.horizon,a.n,a.sensitivity,a.ece,a.brier,b.brier previous_brier, " +
+                "CASE WHEN a.n<200 OR a.sensitivity IS NULL THEN 'PENDING' " +
+                "WHEN a.sensitivity<0.60 OR a.ece>0.05 OR a.brier>b.brier+0.02 THEN 'WARN' ELSE 'OK' END health " +
+                "FROM windows_by_version a LEFT JOIN windows_by_version b ON a.model_version=b.model_version " +
+                "AND a.horizon=b.horizon AND b.recent=0 AND b.n=1000 WHERE a.recent=1 " +
+                "ORDER BY a.model_version,a.horizon DESC", run));
         data.put("metrics", jdbc.queryForList(
                 "SELECT model_version,horizon,threshold,COUNT(*) scored,SUM(1-timely) late, " +
+                "AVG(CAST(features->>'$.weather_missing' AS UNSIGNED)) weather_missing_rate, " +
                 "SUM(timely AND warned) warnings, SUM(timely AND actual IS NOT NULL) evaluated, " +
                 "SUM(timely AND actual IS NOT NULL AND warned) predicted_positive, " +
                 "SUM(IF(timely AND actual=1,1,0)) positives,SUM(IF(timely AND actual=1 AND warned,1,0)) hits, " +
@@ -152,11 +176,23 @@ public class QueryService {
                 "AVG(IF(timely AND warned, minutes_ahead,NULL)) avg_lead " +
                 "FROM preflight_evaluation WHERE run_id=? GROUP BY model_version,horizon,threshold " +
                 "ORDER BY MAX(scored_at) DESC,horizon DESC", run));
-        data.put("results", jdbc.queryForList(changes +
+        String filter = "";
+        if ("miss".equals(outcome)) filter = "AND timely AND actual=1 AND NOT warned ";
+        if ("false".equals(outcome)) filter = "AND timely AND actual=0 AND warned ";
+        if ("hit".equals(outcome)) filter = "AND timely AND actual=1 AND warned ";
+        List<Map<String, Object>> results = jdbc.queryForList(changes +
                 "SELECT seq,airline,fl_number,origin,dest,horizon,score,warned,timely,actual,cancelled,diverted," +
-                "arr_delay,minutes_ahead,result_at,risk,raw_score,previous_score,transition_type,model_version FROM tracked WHERE result_at IS NOT NULL " +
-                "ORDER BY result_at DESC,seq,horizon DESC LIMIT 20", run));
+                "arr_delay,minutes_ahead,result_at,risk,raw_score,features->>'$.explanation' explanation,previous_score,transition_type,model_version FROM tracked WHERE result_at IS NOT NULL " +
+                filter + "ORDER BY result_at DESC,seq,horizon DESC LIMIT 21 OFFSET ?", run, (page - 1L) * 20);
+        data.put("more", results.size() > 20);
+        data.put("results", results.subList(0, Math.min(20, results.size())));
         return data;
+    }
+
+    public List<Map<String, Object>> predictionRuns() {
+        return jdbc.queryForList("SELECT run_id, MIN(DATE(scheduled_time)) first_day, " +
+                "MAX(DATE(scheduled_time)) last_day, COUNT(DISTINCT seq) flights, MAX(scored_at) latest " +
+                "FROM preflight_score WHERE run_id<>'live' GROUP BY run_id ORDER BY latest DESC");
     }
 
     public List<Map<String, Object>> predictionsTop(int limit) {
@@ -180,10 +216,16 @@ public class QueryService {
                 "FROM dim_airport WHERE latitude IS NOT NULL ORDER BY flights DESC");
     }
 
-    public Map<String, Object> flightList(String date, String airline, String origin, String dest,
+    public Map<String, Object> flightList(String date, String airline, String origin, String dest, Integer number,
                                           Double minDelay, Double maxDelay, int page, int size) {
+        page = Math.max(1, page);
+        size = Math.max(1, Math.min(200, size));
         StringBuilder where = new StringBuilder(" WHERE 1=1");
         List<Object> args = new ArrayList<>();
+        if (number != null) {
+            where.append(" AND fl_number = ?");
+            args.add(number);
+        }
         if (date != null && !date.trim().isEmpty()) {
             where.append(" AND fl_date = ?");
             args.add(date.trim());
@@ -211,14 +253,17 @@ public class QueryService {
         Long total = jdbc.queryForObject("SELECT COUNT(*) FROM ads_flight_list" + where, Long.class, args.toArray());
         List<Object> pageArgs = new ArrayList<>(args);
         pageArgs.add(size);
-        pageArgs.add(Math.max(0, (page - 1) * size));
+        pageArgs.add((page - 1L) * size);
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT rowkey, fl_date, airline_code, airline_name, fl_number, origin, dest, " +
-                "crs_dep_time, dep_delay, arr_delay, cancelled, status, distance " +
+                "crs_dep_time, dep_delay, arr_delay, cancelled, " +
+                "CASE WHEN cancelled=1 THEN 'cancelled' WHEN arr_delay IS NULL THEN 'unknown' " +
+                "WHEN arr_delay>=15 THEN 'delayed' ELSE 'ontime' END status, distance " +
                 "FROM ads_flight_list" + where +
-                " ORDER BY fl_date DESC, crs_dep_time LIMIT ? OFFSET ?",
+                " ORDER BY fl_date DESC, crs_dep_time, rowkey LIMIT ? OFFSET ?",
                 pageArgs.toArray());
         Map<String, Object> result = new LinkedHashMap<>();
+        result.putAll(jdbc.queryForMap("SELECT MIN(fl_date) first_date, MAX(fl_date) last_date FROM ads_flight_list"));
         result.put("total", total == null ? 0 : total);
         result.put("page", page);
         result.put("size", size);

@@ -9,15 +9,15 @@ import pyarrow.parquet as pq
 from scipy.special import expit, logit
 
 if __package__:
-    from .fit_dynamic import ALL, check
+    from .fit_dynamic import check
 else:
-    from fit_dynamic import ALL, check
+    from fit_dynamic import check
 
 KEY = ["fl_date", "airline", "fl_number", "origin", "dest", "crs_dep_time"]
 
 
 def tree_scores(part, df):
-    cols = {k: df[k].to_numpy() for k in ALL}
+    cols = {k: df[k].to_numpy() for k in df.columns}
     margin = np.zeros(len(df))
 
     def visit(node, ix):

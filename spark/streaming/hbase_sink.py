@@ -26,13 +26,15 @@ def log(msg: str) -> None:
 
 
 def b(v) -> bytes:
-    return b"" if v is None else str(v).encode("utf-8")
+    return b"" if v is None or str(v).lower() == "nan" else str(v).encode("utf-8")
 
 
 def status_of(f: dict) -> str:
     if int(f.get("cancelled") or 0) == 1:
         return "cancelled"
-    if float(f.get("dep_delay") or 0) >= 15:
+    if not b(f.get("arr_delay")):
+        return "unknown"
+    if float(f["arr_delay"]) >= 15:
         return "delayed"
     return "ontime"
 

@@ -148,3 +148,11 @@ node web/scripts/screenshot.mjs      # 输出 /tmp/shot-*.png，四页 + 明细�
 - Sqoop 1.4.7 的 `MySQLManager` 构造器缺陷导致 `list-databases` 不可用；统一 `--driver com.mysql.cj.jdbc.Driver` 走 GenericJdbcManager，`eval/import/export` 正常。
 - HBase REST 使用 `info:*` 通配会 404，API 改为行级读取后解码 Base64 Cell。
 - 15 GiB 单机内存：HBase RS 1 GB、Kafka 0.5–0.75 GB、Spark driver 2 GB；不要同时跑 YARN 与 2 GB local 作业。
+
+### 模型运维
+预测页展示近期表现、单航班风险解释和重训状态。批处理完成后，若两个提前量的传播特征目录齐备，自动检查输入变化并按需重训。触发条件、发布门槛和回滚见[第八阶段报告](docs/第八阶段收尾报告.md)。
+
+### 网页操作
+- 启动流服务和应用后，在实时监控大屏展开“预测回放控制”。本机操作者从 `data/logs/replay.token` 读取口令，选一天和倍速即可开始、暂停或续播。建议 120×。口令由 `scripts/start-app.sh` 首次生成，请仅在可信本机环境使用。
+- 在预测页按日期查找批次，选择后可翻页查看命中、误报、漏报。下方可选择两个离线版本比较六项指标。操作限制和回归步骤见 [预测与回放](docs/PRED.md)。
+- 航班明细页面展示实际索引日期范围，支持航班号和到达延误区间查询。列表和弹窗分别展示起飞、到达状态。未知结果不计为准点。

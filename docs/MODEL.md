@@ -88,3 +88,5 @@ RF/GBT 在训练集 40% 样本（718,556 行）上训练以控制单机耗时；
 - 后续可增强：引入 FAA/NAS 流量通告、机场跑道构型、天气预报而非实况、同日同航司前序航班延误等。
 - 复现：`scripts/run-batch.sh`，或
   `spark-submit --master 'local[4]' --driver-memory 2g spark/batch/train_model.py --models lr,rf,gbt --tree-sample 0.4`
+
+在线模型的自动重训、双提前量发布门槛与验证数据见[第八阶段报告](第八阶段收尾报告.md)。独立执行 fit_rotation.py 默认比较 v4，复现第七阶段需显式指定 `--baseline spark/models/preflight-v3.2.json`。
