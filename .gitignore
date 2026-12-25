@@ -16,3 +16,5 @@ target/
 .DS_Store
 data/rotation/
 data/models/
+docs/
+AGENTS.md
